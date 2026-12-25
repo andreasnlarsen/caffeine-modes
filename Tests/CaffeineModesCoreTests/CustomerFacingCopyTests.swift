@@ -1,4 +1,5 @@
 import AppKit
+import CaffeineModesCore
 import XCTest
 @testable import CaffeineModesApp
 
@@ -34,9 +35,29 @@ final class CustomerFacingCopyTests: XCTestCase {
     func testAboutContainsThePermanentHeatWarning() {
         XCTAssertEqual(
             MenuBarCopy.aboutInformativeText,
-            "Three clear Amphetamine modes for work, night, and short travel.\n\n"
+            "Caffeine Modes keeps your Mac awake during Work. Night and Travel use Amphetamine.\n\n"
                 + "Night and Travel can make a closed Mac hot. "
                 + "Do not run a closed Mac inside an enclosed bag."
         )
+    }
+
+    func testWorkStopReasonOnlyAppearsForTheCurrentVerifiedOffState() {
+        let reason = "Work stopped below 15% on battery."
+        var snapshot = ModeSnapshot(
+            requestedMode: .off,
+            observedState: nil,
+            ownershipMarker: nil,
+            health: .ready,
+            detail: reason
+        )
+        XCTAssertEqual(MenuBarCopy.offDetail(for: snapshot), reason)
+        snapshot.requestedMode = .work
+        XCTAssertNil(MenuBarCopy.offDetail(for: snapshot))
+        snapshot.requestedMode = .off
+        snapshot.health = .amphetamineMissing
+        XCTAssertNil(MenuBarCopy.offDetail(for: snapshot))
+        snapshot.health = .ready
+        snapshot.detail = nil
+        XCTAssertNil(MenuBarCopy.offDetail(for: snapshot))
     }
 }

@@ -5,9 +5,15 @@ import Foundation
 
 enum MenuBarCopy {
     static let aboutInformativeText =
-        "Three clear Amphetamine modes for work, night, and short travel.\n\n"
+        "Caffeine Modes keeps your Mac awake during Work. Night and Travel use Amphetamine.\n\n"
         + "Night and Travel can make a closed Mac hot. "
         + "Do not run a closed Mac inside an enclosed bag."
+
+    static func offDetail(for snapshot: ModeSnapshot) -> String? {
+        guard snapshot.requestedMode == .off, snapshot.health == .ready,
+              let detail = snapshot.detail, !detail.isEmpty else { return nil }
+        return detail
+    }
 }
 
 @MainActor
@@ -26,6 +32,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     private let launchItem = NSMenuItem(title: "Launch at Login", action: #selector(toggleLaunchAtLogin), keyEquivalent: "")
     private let quitItem = NSMenuItem(title: "Quit Caffeine Modes", action: #selector(quitApp), keyEquivalent: "q")
     private var modeItems: [OperatingModeKey: NSMenuItem] = [:]
+    private var travelParentItem: NSMenuItem?
     private var snapshot = ModeSnapshot(requestedMode: .off, observedState: nil, ownershipMarker: nil, health: .setupIncomplete)
     private var powerReport: PowerAssertionReport?
     private var lifecycleError = LifecycleErrorState()
@@ -52,7 +59,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
             )
         },
         confirm: { [weak self] reason in
-            self?.confirmModeSelection(reason) ?? false
+            await self?.confirmModeSelection(reason) ?? false
         }
     )
 
@@ -114,14 +121,18 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         alert.informativeText = "Recommended. This keeps your menu-bar control ready after each restart."
         alert.addButton(withTitle: "Enable")
         alert.addButton(withTitle: "Not Now")
-        if alert.runModal() == .alertFirstButtonReturn {
-            do {
-                try launchManager.setEnabled(true)
-            } catch {
-                showError(error)
+        Task { @MainActor [weak self] in
+            let enable = await RunLoopModal.run { alert.runModal() == .alertFirstButtonReturn }
+            guard let self else { return }
+            if enable {
+                do {
+                    try self.launchManager.setEnabled(true)
+                } catch {
+                    await self.showErrorFromRunLoop(error)
+                }
             }
+            self.refresh()
         }
-        refresh()
     }
 
     private func configureMenu() {
@@ -152,6 +163,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
             modeItems[.travel(minutes)] = item
         }
         travel.submenu = travelMenu
+        travelParentItem = travel
         menu.addItem(travel)
         menu.addItem(.separator())
 
@@ -227,7 +239,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
                 if let postUnlockOwnershipID {
                     self.postUnlockChoice.transitionFailed(for: postUnlockOwnershipID)
                 }
-                self.showError(error)
+                await self.showErrorFromRunLoop(error)
             }
             self.transitionInProgress = false
             self.updateMenuAvailability()
@@ -235,7 +247,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         }
     }
 
-    private func confirmModeSelection(_ reason: ModeSelectionConfirmation) -> Bool {
+    private func confirmModeSelection(_ reason: ModeSelectionConfirmation) async -> Bool {
         let alert = NSAlert()
         alert.alertStyle = .warning
         let presentation = reason.presentation
@@ -255,7 +267,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         alert.informativeText = message
         alert.addButton(withTitle: presentation.confirmButtonTitle)
         alert.addButton(withTitle: "Cancel")
-        return alert.runModal() == .alertFirstButtonReturn
+        return await RunLoopModal.run { alert.runModal() == .alertFirstButtonReturn }
     }
 
     @objc private func showSettings() {
@@ -270,6 +282,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         let mode = snapshot.requestedMode
         guard mode == .night || mode.travelDurationMinutes != nil else { return }
 
+        postUnlockChoice.relockRequested(for: ownershipID)
         transitionInProgress = true
         statusLine.title = mode == .night ? "Retrying display sleep…" : "Trying to lock…"
         updateMenuAvailability()
@@ -284,7 +297,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
                 self.lifecycleError.clear()
                 self.publishModeObservation(retried)
             } catch {
-                self.showError(error)
+                await self.showErrorFromRunLoop(error)
             }
             self.transitionInProgress = false
             self.updateMenuAvailability()
@@ -324,6 +337,14 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     func presentTerminationError(_ error: Error) {
         showError(error)
         refresh()
+    }
+
+    func workStateDidChange() {
+        refresh()
+    }
+
+    func noteUnlockEvent() {
+        postUnlockChoice.unlockEventObserved()
     }
 
     func lifecycleDidFinish(
@@ -461,6 +482,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
             ? snapshot.ownershipMarker?.id
             : nil
         postUnlockChoice.modeDidChange(awayOwnershipID: awayOwnershipID)
+        settingsWindow.updateDiagnosticAvailability(for: snapshot)
         hasObservedSnapshot = true
         lastObservationWasRestoredSession = restoredSession
         onModeObserved?(snapshot, restoredSession)
@@ -478,6 +500,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         modeItems.values.forEach { $0.state = .off }
         let key = OperatingModeKey(snapshot.requestedMode)
         modeItems[key]?.state = .on
+        travelParentItem?.state = snapshot.requestedMode.travelDurationMinutes == nil ? .off : .on
     }
 
     private func updateStatus() {
@@ -524,11 +547,19 @@ final class MenuBarController: NSObject, NSMenuDelegate {
                 mode: snapshot.requestedMode,
                 safety: snapshot.safety,
                 report: powerReport,
-                travelSecondsRemaining: travelSeconds
+                travelSecondsRemaining: travelSeconds,
+                userKeptModeAfterUnlock: postUnlockChoice.userKeptModeRunning(
+                    for: snapshot.ownershipMarker?.id
+                )
             )
-            title = presentation.statusLine
-            toolTip = presentation.toolTip
-            statusAccessibilityDescription = presentation.accessibilityDescription
+            if let detail = MenuBarCopy.offDetail(for: snapshot) {
+                title = "\(presentation.statusLine) · \(detail)"
+                toolTip = "\(presentation.toolTip)\n\(detail)"
+            } else {
+                title = presentation.statusLine
+                toolTip = presentation.toolTip
+                statusAccessibilityDescription = presentation.accessibilityDescription
+            }
             if presentation.hasModeSafetyWarning || presentation.hasInspectionError {
                 symbol = "exclamationmark.triangle.fill"
             } else {
@@ -563,7 +594,10 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         guard let recovery = ModeSafetyRecoveryPresentation.make(
             mode: snapshot.requestedMode,
             safety: snapshot.safety,
-            report: powerReport
+            report: powerReport,
+            userKeptModeAfterUnlock: postUnlockChoice.userKeptModeRunning(
+                for: snapshot.ownershipMarker?.id
+            )
         ) else {
             safetyDetailItem.isHidden = true
             retrySafetyItem.isHidden = true
@@ -655,6 +689,10 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         let alert = NSAlert(error: error)
         alert.alertStyle = .warning
         alert.runModal()
+    }
+
+    private func showErrorFromRunLoop(_ error: Error) async {
+        await RunLoopModal.run { [weak self] in self?.showError(error) }
     }
 }
 

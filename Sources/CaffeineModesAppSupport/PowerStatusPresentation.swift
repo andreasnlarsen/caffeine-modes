@@ -15,10 +15,19 @@ public struct ModeSafetyRecoveryPresentation: Equatable, Sendable {
     public static func make(
         mode: OperatingMode,
         safety: ModeSafety,
-        report: PowerAssertionReport?
+        report: PowerAssertionReport?,
+        userKeptModeAfterUnlock: Bool = false
     ) -> ModeSafetyRecoveryPresentation? {
+        if userKeptModeAfterUnlock, safety == .nightUnlocked || safety == .travelUnlocked {
+            return ModeSafetyRecoveryPresentation(
+                detail: "You unlocked your Mac and kept \(mode.displayName) on.",
+                retryTitle: mode == .night ? "Lock and Turn Displays Off" : "Lock Again",
+                turnOffTitle: "Turn Off \(mode.displayName)"
+            )
+        }
         switch mode {
         case .night where safety != .ready:
+            let waker = report?.displayWakingProcesses.sorted().first
             let process = report?.displaySleepBlockingProcesses.sorted().first
             let detail: String
             switch safety {
@@ -27,7 +36,8 @@ public struct ModeSafetyRecoveryPresentation: Equatable, Sendable {
             case .nightLockStateUnavailable:
                 detail = "Your Mac may be unlocked."
             default:
-                detail = process.map { "Display stay-awake request: \($0)." }
+                detail = waker.map { "\($0) turned the display on." }
+                    ?? process.map { "Display stay-awake request: \($0)." }
                     ?? "Your screen may still be visible."
             }
             return ModeSafetyRecoveryPresentation(
@@ -74,8 +84,11 @@ public struct PowerStatusPresentation: Equatable, Sendable {
         mode: OperatingMode,
         safety: ModeSafety = .ready,
         report: PowerAssertionReport?,
-        travelSecondsRemaining: Int? = nil
+        travelSecondsRemaining: Int? = nil,
+        userKeptModeAfterUnlock: Bool = false
     ) -> PowerStatusPresentation {
+        let keptAfterUnlock = userKeptModeAfterUnlock
+            && (safety == .nightUnlocked || safety == .travelUnlocked)
         let displayBlockers = report?.displaySleepBlockingProcesses ?? []
         let systemBlockers = report?.systemSleepBlockingProcesses ?? []
         let diskBlockers = report?.diskIdleBlockingProcesses ?? []
@@ -109,7 +122,9 @@ public struct PowerStatusPresentation: Equatable, Sendable {
             case .nightDisplayStateUnavailable:
                 statusLine = "Night · Displays not checked · Mac working while locked"
             case .nightUnlocked:
-                statusLine = "Night · Mac did not lock"
+                statusLine = keptAfterUnlock
+                    ? "Night · Still on · Mac unlocked"
+                    : "Night · Mac did not lock"
             case .nightLockStateUnavailable:
                 statusLine = "Night · Lock not checked"
             case .travelUnlocked, .travelLockStateUnavailable:
@@ -121,7 +136,9 @@ public struct PowerStatusPresentation: Equatable, Sendable {
             case .ready:
                 statusLine = "Travel · \(countdown) left · Mac working while locked"
             case .travelUnlocked:
-                statusLine = "Travel · \(countdown) left · Mac did not lock"
+                statusLine = keptAfterUnlock
+                    ? "Travel · \(countdown) left · Mac unlocked"
+                    : "Travel · \(countdown) left · Mac did not lock"
             case .travelLockStateUnavailable:
                 statusLine = "Travel · \(countdown) left · Lock not checked"
             case .nightDisplaysVisible, .nightDisplayStateUnavailable,
@@ -149,9 +166,14 @@ public struct PowerStatusPresentation: Equatable, Sendable {
             processes: diskBlockers,
             empty: "no external process blocker detected"
         )
+        let wakers = report?.displayWakingProcesses ?? []
+        let wakeDetail = wakers.isEmpty
+            ? nil
+            : "Display wake: \(formattedNames(wakers)) can turn the display on."
         let inspectionDetail = report == nil
             ? "Power assertion details are unavailable."
-            : [displayDetail, systemDetail, diskDetail].joined(separator: "\n")
+            : ([displayDetail] + (wakeDetail.map { [$0] } ?? []) + [systemDetail, diskDetail])
+                .joined(separator: "\n")
         let lidDetail: String
         switch mode {
         case .night, .travel:
@@ -184,7 +206,7 @@ public struct PowerStatusPresentation: Equatable, Sendable {
                 statusLine: statusLine,
                 travelSecondsRemaining: travelSecondsRemaining
             ),
-            hasModeSafetyWarning: safety != .ready,
+            hasModeSafetyWarning: safety != .ready && !keptAfterUnlock,
             hasInspectionError: report == nil && mode == .off
         )
     }

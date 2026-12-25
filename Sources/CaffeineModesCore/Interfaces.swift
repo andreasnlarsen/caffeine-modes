@@ -1,7 +1,23 @@
 import Foundation
 
+public enum WorkPowerSource: Equatable, Sendable {
+    public static let minimumBatteryPercent = 15
+
+    case external
+    case battery(percent: Int)
+    case unavailable
+}
+
+public protocol NativeWorkControlling: AnyObject {
+    func powerSource() -> WorkPowerSource
+    func maintain(keepDisplayAwake: Bool) throws
+    func stop()
+}
+
 public protocol AmphetamineControlling: AnyObject {
     var isInstalled: Bool { get }
+    /// Passive checks must test this first because readState can launch Amphetamine.
+    var isRunning: Bool { get }
     var installedVersion: String? { get }
 
     func readState(timeout: TimeInterval) throws -> AmphetamineState
@@ -25,7 +41,7 @@ public protocol ScreenLockStateInspecting: AnyObject {
 }
 
 public protocol PowerProtectInspecting: AnyObject {
-    func inspect() -> PowerProtectStatus
+    func inspect(for generation: AmphetamineGeneration?) -> PowerProtectStatus
 }
 
 public protocol ClamshellContextInspecting: AnyObject {
@@ -34,6 +50,15 @@ public protocol ClamshellContextInspecting: AnyObject {
 
 public protocol AmphetamineBatteryProtectionInspecting: AnyObject {
     func inspect(timeout: TimeInterval) throws -> AmphetamineBatteryProtectionConfiguration?
+}
+
+public protocol BatteryLevelInspecting: AnyObject {
+    func currentChargePercent() -> Int?
+}
+
+public final class UnknownBatteryLevel: BatteryLevelInspecting {
+    public init() {}
+    public func currentChargePercent() -> Int? { nil }
 }
 
 public protocol DisplaySleeping: AnyObject {
@@ -93,7 +118,7 @@ public protocol ModeControlling: AnyObject {
     func disableTriggers() throws
     func runClosedDisplayReadinessTest(authorizingSessionReplacement: Bool) throws
     func handleScreenUnlocked(expectedOwnershipID: UUID?) throws -> ModeSnapshot
-    func resleepNightIfLocked(expectedOwnershipID: UUID?) throws -> ModeSnapshot
+    func sleepDisplaysIfLocked(expectedOwnershipID: UUID?) throws -> ModeSnapshot
     func retryNightDisplaySleep(expectedOwnershipID: UUID?) throws -> ModeSnapshot
     func retryTravelLock(expectedOwnershipID: UUID?) throws -> ModeSnapshot
     func hasActiveSessionForQuit() throws -> Bool

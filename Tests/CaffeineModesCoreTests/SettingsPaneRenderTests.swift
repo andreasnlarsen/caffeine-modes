@@ -1,23 +1,9 @@
 import AppKit
+import CaffeineModesAppSupport
 import CaffeineModesCore
 import XCTest
 @testable import CaffeineModesApp
 
-/// Renders the real Settings window and writes one PNG per pane state, then
-/// asserts the sizing contract: a stable 720-point width, a height that fits
-/// the selected pane, and a fixed top edge across pane changes.
-///
-/// Rendering needs a window server, so the whole class is skipped unless
-/// `RENDER_SETTINGS_PANES=1` is set. Output goes to `RENDER_SETTINGS_DIR`
-/// (default: the system temporary directory). Captures ask the WindowServer
-/// for the composited window image because offscreen `cacheDisplay` cannot
-/// rasterize the glass toolbar-selection capsule: it falls back to an opaque
-/// white block that fakes a broken toolbar. Ordering a window in is what makes
-/// the WindowServer composite it, and macOS relocates fully-offscreen windows
-/// onto a screen at that moment, so the window is kept ordered in for the
-/// whole test at a level below the desktop wallpaper, excluded from Mission
-/// Control, with the process at the `.prohibited` activation policy: runs
-/// stay invisible and never take focus.
 final class SettingsPaneRenderTests: XCTestCase {
     private let readyReport = SetupReport(
         amphetamineInstalled: true,
@@ -134,11 +120,13 @@ final class SettingsPaneRenderTests: XCTestCase {
         let topEdge = try windowTopEdge(of: windowController)
         try snapshot(windowController, name: "general")
         XCTAssertEqual(windowController.window?.title, "General")
-        XCTAssertEqual(
-            staticTextCount(in: windowController, containing: "closed-display mode"),
-            1,
-            "General must state the Work closed-display note exactly once"
-        )
+        for text in [
+            "Work stops when you quit Caffeine Modes",
+            "Below 15% charge, Work runs only on external power",
+            "Work leaves Amphetamine’s settings unchanged"
+        ] {
+            XCTAssertEqual(staticTextCount(in: windowController, containing: text), 1)
+        }
         XCTAssertEqual(
             staticTextCount(in: windowController, containing: "will not start until Amphetamine matches"),
             1,
@@ -187,6 +175,51 @@ final class SettingsPaneRenderTests: XCTestCase {
     }
 
     @MainActor
+    func testSetupPaneWithAmphetamineDataAccessDenied() throws {
+        var report = readyReport
+        report.batteryProtection.observation = .accessDenied
+        let windowController = try makeWindowController(report: report)
+        try selectPane(windowController, .setup)
+        waitUntilIdle(windowController)
+        try snapshot(windowController, name: "setup-amphetamine-access-denied")
+        XCTAssertEqual(staticTextCount(in: windowController, containing: "Files & Folders"), 1)
+        XCTAssertLessThan(try contentSize(of: windowController).height, 620)
+    }
+
+    @MainActor
+    func testSetupShowsVersionSpecificPowerProtectAndBatteryFailures() throws {
+        var report = readyReport
+        report.detectedVersion = "6.0"
+        report.powerProtect.isInstalled = false
+        report.batteryProtection.observation = .unsupportedSettings
+        let presentation = SetupStatusPresentation.make(report: report)
+        XCTAssertEqual(presentation.powerProtect.action, .getPowerProtectForSix)
+        XCTAssertNil(presentation.batteryProtection.action)
+        XCTAssertFalse(presentation.isComplete)
+        let controller = try makeWindowController(report: report)
+        try selectPane(controller, .setup)
+        waitUntilIdle(controller)
+        try snapshot(controller, name: "setup-amphetamine-6")
+        XCTAssertLessThan(try contentSize(of: controller).height, 620)
+    }
+
+    @MainActor
+    func testSetupShowsAllIncorrectBatterySettings() throws {
+        var report = readyReport
+        report.batteryProtection = BatteryProtectionStatus(
+            requirement: .defaultValue,
+            configuration: .init(endsSessionOnLowBattery: false, thresholdPercent: 5,
+                                 promptsBeforeEnding: true, ignoresLimitOnExternalPower: true)
+        )
+        let controller = try makeWindowController(report: report)
+        try selectPane(controller, .setup)
+        waitUntilIdle(controller)
+        try snapshot(controller, name: "setup-battery-settings")
+        XCTAssertEqual(staticTextCount(in: controller, containing: "from 5% to 15%"), 1)
+        XCTAssertLessThan(try contentSize(of: controller).height, 620)
+    }
+
+    @MainActor
     func testSetupPaneCheckingState() throws {
         let windowController = try makeWindowController(report: readyReport, reportDelay: 1.2)
         try selectPane(windowController, .setup)
@@ -205,6 +238,24 @@ final class SettingsPaneRenderTests: XCTestCase {
         try snapshot(windowController, name: "developer")
         XCTAssertEqual(windowController.window?.title, "Developer")
         XCTAssertLessThan(developerSize.height, 300, "Developer must stay compact")
+    }
+
+    @MainActor
+    func testOpenDeveloperPaneTracksWorkWithoutStartingAnAmphetamineSession() throws {
+        let windowController = try makeWindowController(report: readyReport)
+        windowController.show(pane: .developer, includeDeveloper: true)
+        waitUntilIdle(windowController)
+        let run = try XCTUnwrap(findButton(titled: "Run Diagnostic", in: windowController))
+        XCTAssertTrue(run.isEnabled)
+        windowController.updateDiagnosticAvailability(for: ModeSnapshot(
+            requestedMode: .work, observedState: nil, ownershipMarker: nil, health: .ready
+        ))
+        XCTAssertFalse(run.isEnabled)
+        XCTAssertEqual(staticTextCount(in: windowController, containing: "Turn Off Work first"), 1)
+        windowController.updateDiagnosticAvailability(for: ModeSnapshot(
+            requestedMode: .off, observedState: .inactive, ownershipMarker: nil, health: .ready
+        ))
+        XCTAssertTrue(run.isEnabled)
     }
 
     @MainActor
@@ -318,13 +369,6 @@ final class SettingsPaneRenderTests: XCTestCase {
         XCTAssertEqual(changeCount, 3)
     }
 
-    /// Captures Setup and Modes in dark and proves the dark pixels are real:
-    /// the window resolves dark before capture, the background rasterizes
-    /// dark, and each dark capture differs byte-for-byte from a light capture
-    /// of the same pane in the same window. Dark is applied to the window
-    /// directly so the capture does not depend on when the window adopts the
-    /// app-level appearance; the app-level path is covered by
-    /// `testSelectedToolbarItemSurvivesAppearanceSwitch`.
     @MainActor
     func testDarkAppearanceUsesSemanticColors() throws {
         let windowController = try makeWindowController(report: needsActionReport)
@@ -356,10 +400,6 @@ final class SettingsPaneRenderTests: XCTestCase {
         XCTAssertNotEqual(darkModes, lightModes, "Modes dark PNG must differ from light")
     }
 
-    /// Proves the selected toolbar item stays legible in dark: the glass
-    /// selection capsule must rasterize as dark glass, not as the opaque white
-    /// block that `cacheDisplay` used to fake. The capsule is probed inside
-    /// its left edge, away from the symbol and the label.
     @MainActor
     func testToolbarBuiltUnderDarkAppearance() throws {
         applyAppAppearance(named: .darkAqua)
@@ -377,9 +417,6 @@ final class SettingsPaneRenderTests: XCTestCase {
         )
     }
 
-    /// Simulates a system light/dark change the way it reaches this window in
-    /// the real app: through the application appearance, not a per-window
-    /// override. Restores the app to following the system after the test.
     @MainActor
     private func applyAppAppearance(named name: NSAppearance.Name) {
         _ = NSApplication.shared
@@ -411,6 +448,7 @@ final class SettingsPaneRenderTests: XCTestCase {
             launchManager: launchManager
         )
         let window = try XCTUnwrap(windowController.window)
+        // WindowServer may move offscreen windows onscreen. Keep this one behind the desktop.
         window.level = NSWindow.Level(Int(CGWindowLevelForKey(.desktopWindow)) - 1)
         window.collectionBehavior = [.stationary, .ignoresCycle]
         window.orderFrontRegardless()
@@ -524,11 +562,7 @@ final class SettingsPaneRenderTests: XCTestCase {
         return png
     }
 
-    /// Captures the composited window image from the WindowServer. This is the
-    /// only path that rasterizes the glass selection capsule truthfully;
-    /// `cacheDisplay` renders it as an opaque white block. The window is
-    /// already ordered in below the desktop wallpaper, and capturing a window
-    /// this process owns needs no Screen Recording permission.
+    // Offscreen cacheDisplay renders the glass selection capsule as an opaque white block.
     @MainActor
     private func captureWindowImage(_ windowController: SettingsWindowController) throws -> Data {
         let window = try XCTUnwrap(windowController.window)
@@ -548,11 +582,7 @@ final class SettingsPaneRenderTests: XCTestCase {
         return try XCTUnwrap(representation.representation(using: .png, properties: [:]))
     }
 
-    /// Applies a temporary appearance directly to the test window so
-    /// `cacheDisplay` rasterizes real pixels for it: a never-displayed window
-    /// does not lazily adopt the app-level appearance before drawing. The
-    /// override is restored in teardown, and the method asserts the window
-    /// actually resolved the appearance before any capture relies on it.
+    // A window can adopt the app's appearance after the capture.
     @MainActor
     private func applyWindowAppearance(
         named name: NSAppearance.Name,
@@ -571,11 +601,7 @@ final class SettingsPaneRenderTests: XCTestCase {
         )
     }
 
-    /// Samples the selected toolbar item's glass capsule in a capture and
-    /// returns its brightness. The selected item viewer is the only one whose
-    /// glass selection view is visible; the probe sits just inside the
-    /// capsule's left edge, above the label row and left of the symbol, so it
-    /// reads pure capsule pixels.
+    /// Sample inside the selected button, clear of the symbol and label.
     @MainActor
     private func selectedCapsuleBrightness(
         in windowController: SettingsWindowController,
@@ -583,15 +609,15 @@ final class SettingsPaneRenderTests: XCTestCase {
     ) throws -> CGFloat {
         let window = try XCTUnwrap(windowController.window)
         let frameView = try XCTUnwrap(window.contentView?.superview)
+        let toolbar = try XCTUnwrap(window.toolbar)
+        let selectedID = try XCTUnwrap(toolbar.selectedItemIdentifier)
+        let item = try XCTUnwrap(toolbar.items.first { $0.itemIdentifier == selectedID })
         var queue: [NSView] = [frameView]
         var selectedViewer: NSView?
         while let view = queue.popLast() {
-            let isSelectionCapsuleViewer = String(describing: type(of: view))
-                .contains("NSToolbarItemViewer")
-                && view.subviews.contains {
-                    String(describing: type(of: $0)).contains("Glass") && !$0.isHidden
-                }
-            if isSelectionCapsuleViewer {
+            guard !view.isHidden else { continue }
+            if view.accessibilityRole() == .button,
+               view.accessibilityLabel() == item.label || view.accessibilityTitle() == item.label {
                 selectedViewer = view
                 break
             }
@@ -614,8 +640,7 @@ final class SettingsPaneRenderTests: XCTestCase {
         return rgb.brightnessComponent
     }
 
-    /// Samples the pane background at bottom-center, safely inside the outer
-    /// inset and away from the rounded corners, and returns its brightness.
+    // Sample the bottom inset away from the rounded corners.
     private func backgroundBrightness(ofPNG data: Data) throws -> CGFloat {
         let representation = try XCTUnwrap(NSBitmapImageRep(data: data))
         let color = try XCTUnwrap(
@@ -663,7 +688,7 @@ private final class RenderStubModeController: ModeControlling {
     func handleScreenUnlocked(expectedOwnershipID: UUID?) throws -> ModeSnapshot {
         fatalError("not used while rendering")
     }
-    func resleepNightIfLocked(expectedOwnershipID: UUID?) throws -> ModeSnapshot {
+    func sleepDisplaysIfLocked(expectedOwnershipID: UUID?) throws -> ModeSnapshot {
         fatalError("not used while rendering")
     }
     func retryNightDisplaySleep(expectedOwnershipID: UUID?) throws -> ModeSnapshot {
@@ -729,7 +754,7 @@ private final class SequencedReportModeController: ModeControlling {
     func handleScreenUnlocked(expectedOwnershipID: UUID?) throws -> ModeSnapshot {
         fatalError("not used")
     }
-    func resleepNightIfLocked(expectedOwnershipID: UUID?) throws -> ModeSnapshot {
+    func sleepDisplaysIfLocked(expectedOwnershipID: UUID?) throws -> ModeSnapshot {
         fatalError("not used")
     }
     func retryNightDisplaySleep(expectedOwnershipID: UUID?) throws -> ModeSnapshot {

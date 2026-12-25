@@ -7,15 +7,17 @@ import Carbon
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var menuBarController: MenuBarController?
     private var screenLifecycleController: ScreenLifecycleController?
-    private var controller: ModeControlling?
+    private var workMonitor: WorkEventMonitor?
     private var terminationRouter: ApplicationTerminationRouter?
-    private var systemWillPowerOff = false
+    private var systemPowerOffAnnouncedAt: TimeInterval?
+    private var quitDecisionIsInProgress = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApplication.shared.setActivationPolicy(.accessory)
         let store = UserDefaultsModeStore()
         let assertions = IOKitPowerAssertionInspector()
         let controller = ModeController(
+            nativeWork: SystemNativeWork(),
             amphetamine: AmphetamineClient(),
             screenLock: SystemScreenLockPolicyChecker(),
             screenLockState: CGSessionScreenLockStateInspector(),
@@ -25,17 +27,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             displayState: SystemDisplayStateInspector(),
             store: store,
             batteryProtection: AmphetamineBatteryProtectionInspector(),
-            batteryProtectionRequirement: store
+            batteryProtectionRequirement: store,
+            batteryLevel: SystemBatteryLevelInspector()
         )
+        // Quit must leave the main thread free for Amphetamine calls by workers holding the controller lock.
+        let eventRunner = SystemEventRunner(controller: controller)
         let terminationRouter = ApplicationTerminationRouter(
             coordinator: ApplicationTerminationCoordinator(
-                hasActiveSession: controller.hasActiveSessionForQuit,
-                endActiveSession: controller.endActiveSessionForQuit,
+                hasActiveSession: { try await eventRunner.hasActiveSession() },
+                endActiveSession: { try await eventRunner.endActiveSession() },
                 choose: { [weak self] in
-                    self?.menuBarController?.confirmQuitWithActiveSession() ?? .cancel
+                    await RunLoopModal.run {
+                        self?.menuBarController?.confirmQuitWithActiveSession() ?? .cancel
+                    }
                 },
                 chooseWhenInspectionFails: { [weak self] in
-                    self?.menuBarController?.confirmQuitWithoutInspection() ?? .cancel
+                    await RunLoopModal.run {
+                        self?.menuBarController?.confirmQuitWithoutInspection() ?? .cancel
+                    }
                 }
             )
         )
@@ -49,6 +58,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         )
         let screenLifecycleController = ScreenLifecycleController(
             controller: controller,
+            observer: SystemLockedDisplayObserver(
+                lockState: CGSessionScreenLockStateInspector(),
+                displayState: SystemDisplayStateInspector(),
+                assertions: assertions
+            ),
             didFinish: { [weak menuBarController] snapshot, error, operation in
                 menuBarController?.lifecycleDidFinish(
                     snapshot: snapshot,
@@ -57,13 +71,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 )
             }
         )
+        screenLifecycleController.onUnlockEvent = { [weak menuBarController] in
+            menuBarController?.noteUnlockEvent()
+        }
+        let monitor = WorkEventMonitor { [weak menuBarController] in
+            eventRunner.updateWork { [weak menuBarController] in
+                menuBarController?.workStateDidChange()
+            }
+        }
+        self.workMonitor = monitor
         menuBarController.onModeObserved = { [weak screenLifecycleController] snapshot, restoredSession in
+            monitor.setActive(snapshot.requestedMode == .work)
             screenLifecycleController?.modeDidChange(
                 snapshot: snapshot,
                 restoredSession: restoredSession
             )
         }
-        self.controller = controller
         self.terminationRouter = terminationRouter
         self.menuBarController = menuBarController
         self.screenLifecycleController = screenLifecycleController
@@ -80,26 +103,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard let terminationRouter else { return .terminateNow }
 
         let request = currentTerminationRequest()
+        guard request == .user else { return .terminateNow }
+        guard !quitDecisionIsInProgress else { return .terminateCancel }
         let userTaskIsRunning = menuBarController?.hasControllerWorkInProgress == true
             || screenLifecycleController?.isBusy == true
-        if request == .user, userTaskIsRunning {
+        if userTaskIsRunning {
             menuBarController?.presentBusyQuitMessage()
             return .terminateCancel
         }
 
-        do {
-            switch try terminationRouter.decision(for: request) {
-            case .terminateNow: return .terminateNow
-            case .terminateCancel: return .terminateCancel
+        quitDecisionIsInProgress = true
+        Task { @MainActor [weak self] in
+            var shouldTerminate = false
+            do {
+                shouldTerminate = try await terminationRouter.decision(for: .user) == .terminateNow
+            } catch {
+                await RunLoopModal.run { [weak self] in
+                    self?.menuBarController?.presentTerminationError(error)
+                }
             }
-        } catch {
-            menuBarController?.presentTerminationError(error)
-            return .terminateCancel
+            self?.quitDecisionIsInProgress = false
+            NSApplication.shared.reply(toApplicationShouldTerminate: shouldTerminate)
         }
+        return .terminateLater
     }
 
     @objc private func handleSystemWillPowerOff(_ notification: Notification) {
-        systemWillPowerOff = true
+        systemPowerOffAnnouncedAt = ProcessInfo.processInfo.systemUptime
     }
 
     private func currentTerminationRequest() -> ApplicationTerminationRequest {
@@ -107,10 +137,51 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             .currentAppleEvent?
             .paramDescriptor(forKeyword: AEKeyword(kAEQuitReason))?
             .typeCodeValue
+        let secondsSinceAnnouncement = systemPowerOffAnnouncedAt.map {
+            ProcessInfo.processInfo.systemUptime - $0
+        }
         return ApplicationTerminationClassifier.request(
-            systemWillPowerOff: systemWillPowerOff,
+            systemWillPowerOff: ApplicationTerminationClassifier.powerOffAnnouncementIsCurrent(
+                secondsSinceAnnouncement: secondsSinceAnnouncement
+            ),
             appleEventQuitReason: quitReason
         )
+    }
+}
+
+private final class SystemEventRunner: @unchecked Sendable {
+    private let queue = DispatchQueue(
+        label: "com.andreaslar.caffeinemodes.system",
+        qos: .userInitiated
+    )
+    private let controller: ModeController
+
+    init(controller: ModeController) {
+        self.controller = controller
+    }
+
+    func updateWork(onStop: @escaping @MainActor @Sendable () -> Void) {
+        queue.async {
+            if self.controller.updateWorkForSystemEvent() {
+                DispatchQueue.main.async { onStop() }
+            }
+        }
+    }
+
+    func hasActiveSession() async throws -> Bool {
+        try await withCheckedThrowingContinuation { continuation in
+            queue.async {
+                continuation.resume(with: Result { try self.controller.hasActiveSessionForQuit() })
+            }
+        }
+    }
+
+    func endActiveSession() async throws {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            queue.async {
+                continuation.resume(with: Result { try self.controller.endActiveSessionForQuit() })
+            }
+        }
     }
 }
 

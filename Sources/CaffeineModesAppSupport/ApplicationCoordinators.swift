@@ -27,6 +27,14 @@ public enum ApplicationTerminationClassifier {
     private static let restartReason: UInt32 = 0x7265_7374 // 'rest'
     private static let logoutReason: UInt32 = 0x726c_676f // 'rlgo'
 
+    // macOS sends no cancellation notice, so a stale power-off request could suppress later Quit prompts.
+    public static let powerOffAnnouncementLifetime: TimeInterval = 300
+
+    public static func powerOffAnnouncementIsCurrent(secondsSinceAnnouncement: TimeInterval?) -> Bool {
+        guard let secondsSinceAnnouncement else { return false }
+        return secondsSinceAnnouncement >= 0 && secondsSinceAnnouncement <= powerOffAnnouncementLifetime
+    }
+
     public static func request(
         systemWillPowerOff: Bool,
         appleEventQuitReason: UInt32?
@@ -103,6 +111,12 @@ public enum ModeSelectionConfirmation: Equatable, Sendable {
 
     public var presentation: ModeSelectionConfirmationPresentation {
         switch self {
+        case .start(.work), .replaceActiveSession(.work):
+            return ModeSelectionConfirmationPresentation(
+                title: self == .start(.work) ? "Start Work?" : "End the Amphetamine Session and Start Work?",
+                message: "Starting Work can end any active Amphetamine session, even one that starts while you decide.\n\nWork stops when you quit Caffeine Modes. On battery, it also stops below \(WorkPowerSource.minimumBatteryPercent)%.",
+                confirmButtonTitle: "Start Work"
+            )
         case let .start(mode):
             let targetName = mode.confirmationDisplayName
             let effect: String
@@ -181,16 +195,16 @@ public struct ModeSelectionConfirmationPresentation: Equatable, Sendable {
 
 @MainActor
 public final class ApplicationTerminationCoordinator {
-    private let hasActiveSession: () throws -> Bool
-    private let endActiveSession: () throws -> Void
-    private let choose: () -> ActiveSessionQuitChoice
-    private let chooseWhenInspectionFails: () -> UninspectedSessionQuitChoice
+    private let hasActiveSession: () async throws -> Bool
+    private let endActiveSession: () async throws -> Void
+    private let choose: () async -> ActiveSessionQuitChoice
+    private let chooseWhenInspectionFails: () async -> UninspectedSessionQuitChoice
 
     public init(
-        hasActiveSession: @escaping () throws -> Bool,
-        endActiveSession: @escaping () throws -> Void,
-        choose: @escaping () -> ActiveSessionQuitChoice,
-        chooseWhenInspectionFails: @escaping () -> UninspectedSessionQuitChoice = { .cancel }
+        hasActiveSession: @escaping () async throws -> Bool,
+        endActiveSession: @escaping () async throws -> Void,
+        choose: @escaping () async -> ActiveSessionQuitChoice,
+        chooseWhenInspectionFails: @escaping () async -> UninspectedSessionQuitChoice = { .cancel }
     ) {
         self.hasActiveSession = hasActiveSession
         self.endActiveSession = endActiveSession
@@ -200,13 +214,13 @@ public final class ApplicationTerminationCoordinator {
 
     public func decision(
         for request: ApplicationTerminationRequest = .user
-    ) throws -> ApplicationTerminationDecision {
+    ) async throws -> ApplicationTerminationDecision {
         guard request == .user else { return .terminateNow }
         let sessionIsActive: Bool
         do {
-            sessionIsActive = try hasActiveSession()
+            sessionIsActive = try await hasActiveSession()
         } catch {
-            switch chooseWhenInspectionFails() {
+            switch await chooseWhenInspectionFails() {
             case .leaveUnchangedAndQuit:
                 return .terminateNow
             case .cancel:
@@ -214,9 +228,9 @@ public final class ApplicationTerminationCoordinator {
             }
         }
         guard sessionIsActive else { return .terminateNow }
-        switch choose() {
+        switch await choose() {
         case .endAndQuit:
-            try endActiveSession()
+            try await endActiveSession()
             return .terminateNow
         case .leaveRunning:
             return .terminateNow
@@ -236,19 +250,19 @@ public final class ApplicationTerminationRouter {
 
     public func decision(
         for request: ApplicationTerminationRequest = .user
-    ) throws -> ApplicationTerminationDecision {
-        try coordinator.decision(for: request)
+    ) async throws -> ApplicationTerminationDecision {
+        try await coordinator.decision(for: request)
     }
 }
 
 @MainActor
 public final class ModeSelectionCoordinator {
     private let transition: (OperatingMode, Bool) async throws -> ModeSnapshot
-    private let confirm: (ModeSelectionConfirmation) -> Bool
+    private let confirm: (ModeSelectionConfirmation) async -> Bool
 
     public init(
         transition: @escaping (OperatingMode, Bool) async throws -> ModeSnapshot,
-        confirm: @escaping (ModeSelectionConfirmation) -> Bool
+        confirm: @escaping (ModeSelectionConfirmation) async -> Bool
     ) {
         self.transition = transition
         self.confirm = confirm
@@ -258,10 +272,10 @@ public final class ModeSelectionCoordinator {
         do {
             return try await transition(mode, false)
         } catch ModeControlError.activeSessionRequiresConfirmation {
-            guard confirm(.replaceActiveSession(mode)) else { return nil }
+            guard await confirm(.replaceActiveSession(mode)) else { return nil }
             return try await transition(mode, true)
         } catch ModeControlError.sessionStartRequiresConfirmation {
-            guard confirm(.start(mode)) else { return nil }
+            guard await confirm(.start(mode)) else { return nil }
             return try await transition(mode, true)
         }
     }
@@ -583,6 +597,17 @@ public struct PostUnlockChoiceState: Equatable, Sendable {
     private var pendingOwnershipID: UUID?
     private var presentedOwnershipID: UUID?
     private var failedOwnershipID: UUID?
+    private enum Response: Equatable, Sendable {
+        case keptUnlocked(UUID)
+        case requestedLock(UUID)
+
+        var ownershipID: UUID {
+            switch self {
+            case let .keptUnlocked(id), let .requestedLock(id): id
+            }
+        }
+    }
+    private var response: Response?
 
     public init() {}
 
@@ -590,8 +615,25 @@ public struct PostUnlockChoiceState: Equatable, Sendable {
         pendingOwnershipID ?? presentedOwnershipID ?? failedOwnershipID
     }
 
+    public func userKeptModeRunning(for ownershipID: UUID?) -> Bool {
+        guard let ownershipID else { return false }
+        return response == .keptUnlocked(ownershipID)
+    }
+
+    public mutating func relockRequested(for ownershipID: UUID) {
+        guard response?.ownershipID == ownershipID else { return }
+        response = .requestedLock(ownershipID)
+    }
+
+    // A display change while unlocked must preserve the user's previous choice.
+    public mutating func unlockEventObserved() {
+        response = nil
+    }
+
     public mutating func request(for ownershipID: UUID) {
-        guard presentedOwnershipID != ownershipID else { return }
+        guard presentedOwnershipID != ownershipID,
+              response?.ownershipID != ownershipID
+        else { return }
         pendingOwnershipID = ownershipID
         failedOwnershipID = nil
     }
@@ -610,6 +652,7 @@ public struct PostUnlockChoiceState: Equatable, Sendable {
     public mutating func cancelPresentation(for ownershipID: UUID) {
         if presentedOwnershipID == ownershipID {
             presentedOwnershipID = nil
+            response = .keptUnlocked(ownershipID)
         }
     }
 
@@ -624,6 +667,7 @@ public struct PostUnlockChoiceState: Equatable, Sendable {
             pendingOwnershipID = nil
             presentedOwnershipID = nil
             failedOwnershipID = nil
+            if awayOwnershipID != response?.ownershipID { response = nil }
             return
         }
     }

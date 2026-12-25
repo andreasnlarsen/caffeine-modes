@@ -1,9 +1,9 @@
 #!/bin/zsh
 set -euo pipefail
 
-identity="${DEVELOPER_ID_APPLICATION:-Developer ID Application: LEAD MEDIA AS (D79LWN85PJ)}"
-profile="${NOTARY_PROFILE:-notchfocus-notary}"
+project_root="${0:A:h:h}"
+source "$project_root/Scripts/release-metadata.sh"
 
-security find-identity -v -p codesigning | rg -F "$identity" >/dev/null
+security find-identity -v -p codesigning | rg -F "$developer_identity" >/dev/null
 xcrun notarytool history --keychain-profile "$profile" --output-format json >/dev/null
 printf 'PASS RELEASE PREREQUISITES\n'

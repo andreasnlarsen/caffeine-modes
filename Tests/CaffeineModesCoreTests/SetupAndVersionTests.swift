@@ -2,6 +2,33 @@ import CaffeineModesCore
 import XCTest
 
 final class SetupAndVersionTests: XCTestCase {
+    func test6CannotPassSetupWith5Preferences() throws {
+        let f = Fixture()
+        f.amphetamine.installedVersion = "6.0"
+        let c = f.controller
+        let report = c.setupReport()
+        XCTAssertEqual(f.powerProtect.generation, .six)
+        XCTAssertFalse(report.isReady)
+        XCTAssertEqual(report.batteryProtection.observation, .unsupportedSettings)
+        for mode in [OperatingMode.night, .travel(durationMinutes: 30, expiresAt: f.clock.now)] {
+            XCTAssertThrowsError(try c.transition(to: mode, replacingActiveSession: true)) { error in
+                XCTAssertTrue(error.localizedDescription.contains("Amphetamine 6"))
+            }
+        }
+        XCTAssertThrowsError(try c.runClosedDisplayReadinessTest(authorizingSessionReplacement: true))
+        XCTAssertEqual(f.batteryProtection.callCount, 0)
+        XCTAssertTrue(f.amphetamine.commands.allSatisfy { $0 == "read" })
+        XCTAssertEqual(try c.transition(to: .work, replacingActiveSession: true).requestedMode, .work)
+        XCTAssertTrue(f.nativeWork.active)
+    }
+
+    func testAmphetamineFiveStillUsesExistingProtectionChecks() {
+        let f = Fixture()
+        XCTAssertTrue(f.controller.setupReport().isReady)
+        XCTAssertEqual(f.powerProtect.generation, .five)
+        XCTAssertEqual(f.batteryProtection.callCount, 1)
+    }
+
     func testVersionComparisonUsesNumericComponents() {
         XCTAssertFalse(VersionSupport.isSupported(nil))
         XCTAssertFalse(VersionSupport.isSupported("5.3.1"))
@@ -56,6 +83,33 @@ final class SetupAndVersionTests: XCTestCase {
 
         XCTAssertEqual(report.batteryProtection.observation, .notRequired)
         XCTAssertEqual(fixture.batteryProtection.callCount, 0)
+    }
+
+    func testBatteryReadDenialIsSeparateFromAutomationAndRetriedOnCheckAgain() {
+        let fixture = Fixture()
+        fixture.batteryProtection.error = AmphetaminePreferencesError.accessDenied
+        let report = fixture.controller.setupReport()
+        XCTAssertEqual(report.automation, .passed)
+        XCTAssertEqual(report.batteryProtection.observation, .accessDenied)
+        XCTAssertFalse(report.isReady)
+
+        fixture.batteryProtection.error = nil
+        XCTAssertTrue(fixture.controller.setupReport().isReady)
+        XCTAssertEqual(fixture.batteryProtection.callCount, 2)
+    }
+
+    func testBatteryReadDenialHonorsTheCurrentRequirementAndDeadline() {
+        let fixture = Fixture()
+        fixture.batteryProtection.error = AmphetaminePreferencesError.accessDenied
+        fixture.batteryProtection.onOperation = { timeout in
+            fixture.monotonicClock.now += timeout + 1
+        }
+        XCTAssertEqual(fixture.controller.setupReport().batteryProtection.observation, .unavailable)
+
+        fixture.batteryProtection.onOperation = { _ in
+            fixture.batteryProtectionRequirement.batteryProtectionRequirement.isRequired = false
+        }
+        XCTAssertEqual(fixture.controller.setupReport().batteryProtection.observation, .notRequired)
     }
 
     func testOldAmphetamineIsRejectedBeforeMutation() {
@@ -265,7 +319,8 @@ final class SetupAndVersionTests: XCTestCase {
                 authorizingSessionReplacement: true
             )
         ) { error in
-            guard case let .batteryProtectionNotConfigured(mode) = error as? ModeControlError,
+            guard case let .batteryProtectionNotConfigured(mode, status) = error as? ModeControlError,
+                  status.observation == .mismatch,
                   case let .travel(durationMinutes, _) = mode
             else {
                 return XCTFail("Expected the diagnostic battery prerequisite to fail.")
@@ -279,7 +334,7 @@ final class SetupAndVersionTests: XCTestCase {
     func testPassedDiagnosticDoesNotLabelAnotherActiveSessionAsDiagnostic() throws {
         let fixture = Fixture()
         fixture.store.closedDisplayReadinessPassed = true
-        _ = try fixture.controller.transition(to: .work, replacingActiveSession: true)
+        _ = try fixture.controller.transition(to: .night, replacingActiveSession: true)
 
         let report = fixture.controller.setupReport()
 
