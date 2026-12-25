@@ -84,7 +84,8 @@ final class AmphetamineBatteryProtectionInspectorTests: XCTestCase {
             readSnapshot: {
                 events.append("read")
                 return self.valid
-            }
+            },
+            readAccessError: { XCTFail("A valid snapshot needs no access probe"); return nil }
         )
 
         XCTAssertEqual(
@@ -97,6 +98,34 @@ final class AmphetamineBatteryProtectionInspectorTests: XCTestCase {
             )
         )
         XCTAssertEqual(events, ["synchronize", "read"])
+    }
+
+    func testDeniedPreferenceReadRequiresAnActualPermissionError() throws {
+        for code in [EPERM, EACCES, ENOENT, EIO] {
+            for synchronized in [false, true] {
+                let inspector = AmphetamineBatteryProtectionInspector(
+                    synchronize: { synchronized },
+                    readSnapshot: { [:] },
+                    readAccessError: { code }
+                )
+                if code == EPERM || code == EACCES {
+                    XCTAssertThrowsError(try inspector.inspect(timeout: 1)) { error in
+                        XCTAssertEqual(error as? AmphetaminePreferencesError, .accessDenied)
+                    }
+                } else {
+                    XCTAssertNil(try inspector.inspect(timeout: 1))
+                }
+            }
+        }
+    }
+
+    func testReadableButMalformedPreferencesAreNotAnAccessDenial() {
+        let inspector = AmphetamineBatteryProtectionInspector(
+            synchronize: { true },
+            readSnapshot: { ["Low Battery Percent": "fifteen"] },
+            readAccessError: { XCTFail("A nonempty snapshot was read"); return EACCES }
+        )
+        XCTAssertNil(try inspector.inspect(timeout: 1))
     }
 
     func testFailedSynchronizationFailsClosedWithoutReading() {

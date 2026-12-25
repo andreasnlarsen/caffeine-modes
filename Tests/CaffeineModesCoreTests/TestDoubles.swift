@@ -1,8 +1,33 @@
 import CaffeineModesCore
 import Foundation
 
+final class FakeNativeWork: NativeWorkControlling {
+    var source: WorkPowerSource = .external
+    var error: Error?
+    var onMaintain: (() -> Void)?
+    private(set) var active = false
+    private(set) var keepingDisplayAwake = false
+    private(set) var maintainCount = 0
+
+    func powerSource() -> WorkPowerSource { source }
+
+    func maintain(keepDisplayAwake: Bool) throws {
+        maintainCount += 1
+        active = true
+        onMaintain?()
+        if let error { throw error }
+        keepingDisplayAwake = keepDisplayAwake
+    }
+
+    func stop() {
+        active = false
+        keepingDisplayAwake = false
+    }
+}
+
 final class FakeAmphetamine: AmphetamineControlling {
     var isInstalled = true
+    var isRunning = true
     var installedVersion: String? = "5.3.2"
     var state: AmphetamineState = .inactive {
         didSet {
@@ -171,8 +196,11 @@ final class FakeScreenLockState: ScreenLockStateInspecting {
 final class FakePowerProtect: PowerProtectInspecting {
     var status = PowerProtectStatus(isRequired: true, isInstalled: true)
 
-    func inspect() -> PowerProtectStatus {
-        status
+    private(set) var generation: AmphetamineGeneration?
+
+    func inspect(for generation: AmphetamineGeneration?) -> PowerProtectStatus {
+        self.generation = generation
+        return status
     }
 }
 
@@ -247,6 +275,11 @@ final class FakeBatteryProtectionInspector: AmphetamineBatteryProtectionInspecti
     }
 }
 
+final class FakeBatteryLevel: BatteryLevelInspecting {
+    var chargePercent: Int?
+    func currentChargePercent() -> Int? { chargePercent }
+}
+
 final class MemoryBatteryProtectionRequirementStore: BatteryProtectionRequirementStoring {
     var batteryProtectionRequirement = BatteryProtectionRequirement.defaultValue
 }
@@ -273,6 +306,7 @@ final class FixedMonotonicClock: MonotonicTimeProviding, SafetyPollWaiting {
 }
 
 struct Fixture {
+    let nativeWork = FakeNativeWork()
     let amphetamine = FakeAmphetamine()
     let assertions = FakeAssertions()
     let screenLock = FakeScreenLock()
@@ -284,11 +318,13 @@ struct Fixture {
     let batteryProtection = FakeBatteryProtectionInspector()
     let store = MemoryStore()
     let batteryProtectionRequirement = MemoryBatteryProtectionRequirementStore()
+    let batteryLevel = FakeBatteryLevel()
     let clock = FixedClock()
     let monotonicClock = FixedMonotonicClock()
 
     var controller: ModeController {
         ModeController(
+            nativeWork: nativeWork,
             amphetamine: amphetamine,
             screenLock: screenLock,
             screenLockState: screenLockState,
@@ -299,6 +335,7 @@ struct Fixture {
             store: store,
             batteryProtection: batteryProtection,
             batteryProtectionRequirement: batteryProtectionRequirement,
+            batteryLevel: batteryLevel,
             clock: clock,
             monotonicClock: monotonicClock,
             safetyPollWaiter: monotonicClock

@@ -117,6 +117,15 @@ public extension OperatingMode {
     }
 }
 
+public extension OperatingMode {
+    var turnsDisplaysOffWhileLocked: Bool {
+        switch self {
+        case .work, .night: true
+        case .off, .travel, .custom: false
+        }
+    }
+}
+
 public enum PostUnlockMode: String, Equatable, Codable, Sendable {
     case off
     case work
@@ -173,10 +182,16 @@ public struct AmphetamineBatteryProtectionConfiguration: Equatable, Sendable {
     }
 }
 
+public enum AmphetaminePreferencesError: Error {
+    case accessDenied
+}
+
 public enum BatteryProtectionObservation: Equatable, Sendable {
     case matches
     case mismatch
+    case accessDenied
     case unavailable
+    case unsupportedSettings
     case notRequired
 }
 
@@ -193,6 +208,7 @@ public struct BatteryProtectionStatus: Equatable, Sendable {
 
     public var requirement: BatteryProtectionRequirement
     public var observation: BatteryProtectionObservation
+    public private(set) var corrections: [String] = []
 
     public init(
         requirement: BatteryProtectionRequirement,
@@ -207,12 +223,34 @@ public struct BatteryProtectionStatus: Equatable, Sendable {
             self.observation = .unavailable
             return
         }
-        self.observation = configuration.endsSessionOnLowBattery
-            && configuration.thresholdPercent == requirement.thresholdPercent
-            && !configuration.promptsBeforeEnding
-            && !configuration.ignoresLimitOnExternalPower
-            ? .matches
-            : .mismatch
+        if !configuration.endsSessionOnLowBattery {
+            corrections.append("Turn on ‘End session if charge (%) is below’.")
+        }
+        if configuration.thresholdPercent != requirement.thresholdPercent {
+            corrections.append("Change the limit from \(configuration.thresholdPercent)% to \(requirement.thresholdPercent)%.")
+        }
+        if configuration.promptsBeforeEnding {
+            corrections.append("Turn off ‘Prompt before ending a session’.")
+        }
+        if configuration.ignoresLimitOnExternalPower {
+            corrections.append("Turn off ‘Ignore charge (%) if power adapter is connected’.")
+        }
+        self.observation = corrections.isEmpty ? .matches : .mismatch
+    }
+
+    public var failureDetail: String? {
+        switch observation {
+        case .mismatch:
+            "Open Amphetamine’s Session Defaults. " + corrections.joined(separator: " ")
+        case .accessDenied:
+            "macOS blocked access to Amphetamine’s battery settings. Open Setup to check access."
+        case .unavailable:
+            "Caffeine Modes couldn’t read Amphetamine’s battery settings. Open Setup and click Check Again."
+        case .unsupportedSettings:
+            "Caffeine Modes can’t verify Amphetamine 6’s battery limit. Keep using Amphetamine 5.3.2 for protected sessions."
+        case .matches, .notRequired:
+            nil
+        }
     }
 
     public var isReady: Bool {
@@ -412,18 +450,59 @@ public struct PowerAssertionReport: Equatable, Sendable {
     public var displaySleepBlockingProcesses: [String]
     public var systemSleepBlockingProcesses: [String]
     public var diskIdleBlockingProcesses: [String]
+    public var displayWakingProcesses: [String]
+    public var lastHardwareInputAt: Date?
 
     public init(
         displaySleepBlockingProcesses: [String] = [],
         systemSleepBlockingProcesses: [String] = [],
-        diskIdleBlockingProcesses: [String] = []
+        diskIdleBlockingProcesses: [String] = [],
+        displayWakingProcesses: [String] = [],
+        lastHardwareInputAt: Date? = nil
     ) {
         self.displaySleepBlockingProcesses = displaySleepBlockingProcesses
         self.systemSleepBlockingProcesses = systemSleepBlockingProcesses
         self.diskIdleBlockingProcesses = diskIdleBlockingProcesses
+        self.displayWakingProcesses = displayWakingProcesses
+        self.lastHardwareInputAt = lastHardwareInputAt
     }
 
     public static let empty = PowerAssertionReport()
+}
+
+public enum UserActivitySource: Equatable, Sendable {
+    case hardware(device: String?)
+    case application(name: String)
+
+    public static func parse(processName: String, assertionName: String) -> UserActivitySource {
+        let hidPrefix = "com.apple.iohideventsystem.queue.tickle"
+        guard assertionName.hasPrefix(hidPrefix) else {
+            if processName == "powerd", assertionName.contains("lidopen") {
+                return .hardware(device: "lid")
+            }
+            if processName == "bluetoothd", assertionName.contains("HID Activity") {
+                return .hardware(device: "Bluetooth device")
+            }
+            return .application(name: processName)
+        }
+        if assertionName.hasPrefix(hidPrefix + ".nxevent") {
+            // WindowServer reports synthetic input on behalf of the originating process.
+            if let range = assertionName.range(of: " process:") {
+                let name = assertionName[range.upperBound...]
+                    .split(separator: " ", maxSplits: 1).first.map(String.init) ?? ""
+                if !name.isEmpty { return .application(name: name) }
+            }
+            return .application(name: processName)
+        }
+        var device: String?
+        if let start = assertionName.range(of: " product:") {
+            var rest = assertionName[start.upperBound...]
+            if let end = rest.range(of: " eventType:") { rest = rest[..<end.lowerBound] }
+            let name = rest.trimmingCharacters(in: .whitespaces)
+            if !name.isEmpty, name != "(null)" { device = name }
+        }
+        return .hardware(device: device)
+    }
 }
 
 public enum PowerAssertionCategory: Equatable, Sendable {
@@ -480,6 +559,7 @@ public struct SetupReport: Equatable, Sendable {
     public var developerDiagnosticPassed: Bool
     public var developerDiagnosticIsActive: Bool
     public var amphetamineSessionIsActive: Bool?
+    public var nativeWorkIsActive: Bool
 
     public init(
         amphetamineInstalled: Bool,
@@ -492,7 +572,8 @@ public struct SetupReport: Equatable, Sendable {
         batteryProtection: BatteryProtectionStatus = .readyDefault,
         developerDiagnosticPassed: Bool,
         developerDiagnosticIsActive: Bool = false,
-        amphetamineSessionIsActive: Bool? = nil
+        amphetamineSessionIsActive: Bool? = nil,
+        nativeWorkIsActive: Bool = false
     ) {
         self.amphetamineInstalled = amphetamineInstalled
         self.supportedVersion = supportedVersion
@@ -505,6 +586,7 @@ public struct SetupReport: Equatable, Sendable {
         self.developerDiagnosticPassed = developerDiagnosticPassed
         self.developerDiagnosticIsActive = developerDiagnosticIsActive
         self.amphetamineSessionIsActive = amphetamineSessionIsActive
+        self.nativeWorkIsActive = nativeWorkIsActive
     }
 
     public var isReady: Bool {
@@ -525,7 +607,8 @@ public enum ModeControlError: Error, Equatable, LocalizedError, Sendable {
     case triggersEnabled
     case screenLockNotImmediate
     case powerProtectMissing
-    case batteryProtectionNotConfigured(OperatingMode)
+    case batteryProtectionNotConfigured(OperatingMode, BatteryProtectionStatus)
+    case batteryBelowProtectionLimit(mode: OperatingMode, chargePercent: Int, limitPercent: Int)
     case openLidBeforeReplacingClosedDisplaySession(
         from: OperatingMode,
         to: OperatingMode
@@ -552,8 +635,12 @@ public enum ModeControlError: Error, Equatable, LocalizedError, Sendable {
             "Set Require password after screen saver begins or display is turned off to Immediately."
         case .powerProtectMissing:
             "Install Amphetamine Power Protect before you use Night or Travel."
-        case let .batteryProtectionNotConfigured(mode):
-            "Amphetamine cannot protect \(mode.displayName) at low battery. Open Setup to fix it."
+        case let .batteryProtectionNotConfigured(mode, status):
+            "\(mode.displayName) needs battery protection at \(status.requirement.thresholdPercent)%. \(status.failureDetail ?? "")"
+        case let .batteryBelowProtectionLimit(.work, chargePercent, limitPercent):
+            "Battery at \(chargePercent)%. Plug in your Mac to use Work below \(limitPercent)%."
+        case let .batteryBelowProtectionLimit(mode, chargePercent, limitPercent):
+            "Your battery is at \(chargePercent)%. Amphetamine stops \(mode.displayName) below \(limitPercent)%, even when plugged in. Charge to \(limitPercent)% or more and try again."
         case let .openLidBeforeReplacingClosedDisplaySession(sourceMode, targetMode):
             "\(sourceMode.closedDisplaySessionHolderName) is keeping this closed Mac awake. Open the lid before you start \(targetMode.displayName)."
         case let .screenLockStateUnavailable(message):
@@ -561,7 +648,7 @@ public enum ModeControlError: Error, Equatable, LocalizedError, Sendable {
         case .activeSessionRequiresConfirmation:
             "Amphetamine has an active session. Confirm before Caffeine Modes ends or replaces it."
         case .sessionStartRequiresConfirmation:
-            "Confirm before Caffeine Modes starts a new Amphetamine session."
+            "Confirm before Caffeine Modes starts a new mode."
         case let .invalidTravelDuration(minutes):
             "Travel supports only 30, 60, 90, or 120 minutes. Received \(minutes)."
         case .operationTimedOut:

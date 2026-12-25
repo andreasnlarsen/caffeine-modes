@@ -24,6 +24,8 @@ case "$requirement" in
         test -x "$project_root/Scripts/build-app.sh"
         test -x "$project_root/Scripts/release.sh"
         test -x "$project_root/Scripts/verify-release.sh"
+        test -x "$project_root/Scripts/verify-live.sh"
+        test -f "$project_root/docs/release-runbook.md"
         test "$(git -C "$project_root" rev-parse --is-inside-work-tree)" = "true"
         test "$(git -C "$project_root" branch --show-current)" = "main"
         "$project_root/Scripts/verify-spec.sh" >/dev/null 2>&1
@@ -57,8 +59,8 @@ case "$requirement" in
         rg -q 'testCustomDetailDescribesProjectionMismatchWithoutOwnershipClaim' "$project_root/Tests/CaffeineModesCoreTests/ModeControllerTests.swift"
         rg -q 'testLegacyTravelProjectionMigratesToObservedBackendTimer' "$project_root/Tests/CaffeineModesCoreTests/ModeControllerTests.swift"
         rg -q 'testDecodesPre101SignatureAsActiveMode' "$project_root/Tests/CaffeineModesCoreTests/UserDefaultsModeStoreTests.swift"
-        rg -q 'stateMatchesRequestedMode' "$project_root/Sources/CaffeineModesCore/ModeController.swift"
-        run_tests 'ModeControllerTests|UserDefaultsModeStoreTests'
+        rg -q 'testEveryIncorrectSettingIsNamedBeforeAnyLock' "$project_root/Tests/CaffeineModesCoreTests/SessionVerificationTests.swift"
+        run_tests 'ModeControllerTests|UserDefaultsModeStoreTests|SessionVerificationTests|WorkPowerTests'
         ;;
     REQ-004)
         rg -q 'testNightDoesNotLetAnAssertionOverrideVerifiedDisplaySleep' "$project_root/Tests/CaffeineModesCoreTests/ModeControllerTests.swift"
@@ -70,15 +72,18 @@ case "$requirement" in
         rg -q 'testDisplayStateClassificationRequiresEveryOnlineDisplayToBeAsleep' "$project_root/Tests/CaffeineModesCoreTests/SystemDisplayStateInspectorTests.swift"
         rg -q 'testNightSleepsDisplayOnlyAfterAmphetamineVerification' "$project_root/Tests/CaffeineModesCoreTests/ModeControllerTests.swift"
         rg -q 'testJoinedCallerUsesFreshResultWithinOriginalDeadline' "$project_root/Tests/CaffeineModesCoreTests/FreshSingleFlightTests.swift"
-        rg -q 'testWakeInNightChecksLockAndArmsThirtySecondResleep' "$project_root/Tests/CaffeineModesCoreTests/AwayModeWakeStateMachineTests.swift"
-        rg -q 'testDisplayConfigurationChangeInNightChecksLockAndArmsResleep' "$project_root/Tests/CaffeineModesCoreTests/AwayModeWakeStateMachineTests.swift"
+        rg -q 'testAppWakesEvery3SecondsCannotPostponeSleep' "$project_root/Tests/CaffeineModesCoreTests/DisplayOffEnforcerTests.swift"
+        rg -q 'testPersonTypingPasswordIsNotInterrupted' "$project_root/Tests/CaffeineModesCoreTests/DisplayOffEnforcerTests.swift"
+        rg -q 'testSleepCommandFailingNeverMakesItGiveUp' "$project_root/Tests/CaffeineModesCoreTests/DisplayOffEnforcerTests.swift"
+        rg -q 'testLitDisplayIsTurnedOffEvenWithNoWakeNotification' "$project_root/Tests/CaffeineModesCoreTests/ScreenLifecycleControllerTests.swift"
+        rg -q 'testLockedWorkTurnsDisplaysOffButUnlockedWorkNeverDoes' "$project_root/Tests/CaffeineModesCoreTests/RegressionFixTests.swift"
         rg -q 'testLockStateErrorStaysVisibleUntilALifecycleCheckSucceeds' "$project_root/Tests/CaffeineModesCoreTests/ApplicationCoordinatorTests.swift"
         rg -q 'testResleepFailureStaysVisibleUntilResleepSucceeds' "$project_root/Tests/CaffeineModesCoreTests/ApplicationCoordinatorTests.swift"
         rg -q 'testLockedNightResleepsAfterFreshVerification' "$project_root/Tests/CaffeineModesCoreTests/ModeControllerTests.swift"
         rg -q 'testNightResleepRequestFailureStillReportsObservedSafety' "$project_root/Tests/CaffeineModesCoreTests/ModeControllerTests.swift"
         rg -q 'testUnlockRequiresExplicitChoiceAndDoesNotMutateNight' "$project_root/Tests/CaffeineModesCoreTests/ModeControllerTests.swift"
         rg -q 'testUnlockNeverEndsAnIdenticalReplacementSession' "$project_root/Tests/CaffeineModesCoreTests/ModeControllerTests.swift"
-        run_tests 'ModeControllerTests|AwayModeWakeStateMachineTests|FreshSingleFlightTests|PowerStatusPresentationTests|SystemDisplayStateInspectorTests|MenuLifecycleSafetyTests/test(DegradedNightResleepRequiresRetryWithoutCreatingAVisibleError|VerifiedUnlockDoesNotScheduleANightResleepRetry)|ApplicationCoordinatorTests/test(LockStateErrorStaysVisibleUntilALifecycleCheckSucceeds|ResleepFailureStaysVisibleUntilResleepSucceeds)'
+        run_tests 'ModeControllerTests|DisplayOffEnforcerTests|ScreenLifecycleControllerTests|RegressionFixTests|FreshSingleFlightTests|PowerStatusPresentationTests|SystemDisplayStateInspectorTests|MenuLifecycleSafetyTests/test(DegradedNightResleepRequiresRetryWithoutCreatingAVisibleError|VerifiedUnlockDoesNotScheduleANightResleepRetry)|ApplicationCoordinatorTests/test(LockStateErrorStaysVisibleUntilALifecycleCheckSucceeds|ResleepFailureStaysVisibleUntilResleepSucceeds)'
         ;;
     REQ-005)
         rg -q 'allowedTravelDurations = \[30, 60, 90, 120\]' "$project_root/Sources/CaffeineModesCore/Domain.swift"
@@ -88,10 +93,10 @@ case "$requirement" in
         rg -q 'testTravelKeepsOwnedTimedSessionWhenLockDoesNotEngage' "$project_root/Tests/CaffeineModesCoreTests/ModeControllerTests.swift"
         rg -q 'testRetryTravelLockPreservesSessionAndClearsDegradedState' "$project_root/Tests/CaffeineModesCoreTests/ModeControllerTests.swift"
         rg -q 'testTravelNeverResleepsAfterStart' "$project_root/Tests/CaffeineModesCoreTests/ModeControllerTests.swift"
-        rg -q 'testTravelNeverArmsDisplayResleepAfterWakeOrDisplayReconnect' "$project_root/Tests/CaffeineModesCoreTests/AwayModeWakeStateMachineTests.swift"
+        rg -q 'testLockedWorkGoesDarkAndTravelNeverDoes' "$project_root/Tests/CaffeineModesCoreTests/ScreenLifecycleControllerTests.swift"
         rg -q 'testTravelAssertionWarningNamesRequestWithoutCallingItTheCause' "$project_root/Tests/CaffeineModesCoreTests/ApplicationCoordinatorTests.swift"
         rg -q 'testTravelSelectionCanReadAFreshAssertionSnapshot' "$project_root/Tests/CaffeineModesCoreTests/MenuLifecycleSafetyTests.swift"
-        run_tests 'ModeControllerTests|AwayModeWakeStateMachineTests|TravelCountdownFormatterTests|MenuLifecycleSafetyTests/testTravelSelectionCanReadAFreshAssertionSnapshot|ApplicationCoordinatorTests/testTravelAssertionWarningNamesRequestWithoutCallingItTheCause'
+        run_tests 'ModeControllerTests|ScreenLifecycleControllerTests|TravelCountdownFormatterTests|MenuLifecycleSafetyTests/testTravelSelectionCanReadAFreshAssertionSnapshot|ApplicationCoordinatorTests/testTravelAssertionWarningNamesRequestWithoutCallingItTheCause'
         ;;
     REQ-006)
         rg -q 'testQuitInspectionReportsActiveWithoutEndingIt' "$project_root/Tests/CaffeineModesCoreTests/ModeControllerTests.swift"
@@ -125,7 +130,10 @@ case "$requirement" in
         rg -q 'operationTimeout: TimeInterval = 2' "$project_root/Sources/CaffeineModesCore/ModeController.swift"
         rg -q 'mutationRecoveryReserve: TimeInterval = 0.5' "$project_root/Sources/CaffeineModesCore/ModeController.swift"
         rg -q 'testWorkNeverChangesClosedDisplayModeAfterSessionStart' "$project_root/Tests/CaffeineModesCoreTests/ModeControllerTests.swift"
-        rg -q 'testWorkNormalizesInactiveClosedDisplayDefaultWithClosedOrUnknownLid' "$project_root/Tests/CaffeineModesCoreTests/ModeControllerTests.swift"
+        rg -q 'testWorkPreservesInactiveClosedDisplayDefaultWithClosedOrUnknownLid' "$project_root/Tests/CaffeineModesCoreTests/ModeControllerTests.swift"
+        rg -q 'testWorkRequiresVerifiedOffBeforeNativeAcquisition' "$project_root/Tests/CaffeineModesCoreTests/ModeControllerTests.swift"
+        rg -q 'testNativeWorkCannotBeReconstructedFromLegacySessions' "$project_root/Tests/CaffeineModesCoreTests/WorkPowerTests.swift"
+        rg -q 'testLosingPowerStopsWorkBelowLimitAndDoesNotRestart' "$project_root/Tests/CaffeineModesCoreTests/WorkPowerTests.swift"
         rg -q 'testWorkBlocksActiveClosedDisplaySessionWithoutDetectedDirectSwitchConditionsBeforeMutation' "$project_root/Tests/CaffeineModesCoreTests/ModeControllerTests.swift"
         rg -q 'testWorkReplacesOwnedNightWithDetectedClosedLidSwitchConditions' "$project_root/Tests/CaffeineModesCoreTests/ModeControllerTests.swift"
         rg -q 'testWorkReplacesOwnedTravelWithDetectedClosedLidSwitchConditions' "$project_root/Tests/CaffeineModesCoreTests/ModeControllerTests.swift"
@@ -151,11 +159,11 @@ case "$requirement" in
         rg -q 'testBatteryRequirementChangeDuringInspectionFailsClosedBeforeMutation' "$project_root/Tests/CaffeineModesCoreTests/ModeControllerTests.swift"
         rg -q 'testRequiredProtectionMatchesOnlyTheCompleteSafeConfiguration' "$project_root/Tests/CaffeineModesCoreTests/BatteryProtectionStatusTests.swift"
         rg -q 'testExternalPowerBypassIsRejectedWhenOtherSettingsMatch' "$project_root/Tests/CaffeineModesCoreTests/BatteryProtectionStatusTests.swift"
-        rg -q '&& !configuration.ignoresLimitOnExternalPower' "$project_root/Sources/CaffeineModesCore/Domain.swift"
+        rg -q 'if configuration.ignoresLimitOnExternalPower' "$project_root/Sources/CaffeineModesCore/Domain.swift"
         rg -q 'testFailsClosedForMissingMalformedOrOutOfRangeValues' "$project_root/Tests/CaffeineModesCoreTests/AmphetamineBatteryProtectionInspectorTests.swift"
         rg -q 'allowedPercentages = \[5, 10, 15, 20, 25, 30\]' "$project_root/Sources/CaffeineModesCore/Domain.swift"
         rg -Fq 'with timeout of \(timeoutLiteral) seconds' "$project_root/Sources/CaffeineModesApp/AmphetamineClient.swift"
-        run_tests 'ModeControllerTests|BatteryProtectionStatusTests|AmphetamineBatteryProtectionInspectorTests|SystemClamshellContextInspectorTests|ApplicationCoordinatorTests|SetupAndVersionTests/testReadiness.*Mutation'
+        run_tests 'ModeControllerTests|WorkPowerTests|NativeWorkAdapterTests|BatteryProtectionStatusTests|AmphetamineBatteryProtectionInspectorTests|SystemClamshellContextInspectorTests|ApplicationCoordinatorTests|SetupAndVersionTests/testReadiness.*Mutation'
         ;;
     REQ-007)
         rg -q 'NSStatusBar.system.statusItem' "$project_root/Sources/CaffeineModesApp/MenuBarController.swift"
@@ -177,6 +185,7 @@ case "$requirement" in
         rg -Fq 'Turn Off Travel' "$project_root/Sources/CaffeineModesAppSupport/PowerStatusPresentation.swift"
         run_tests 'PowerStatusPresentationTests|SetupStatusPresentationTests|UserDefaultsModeStoreTests|CustomerFacingCopyTests|SettingsPaneRenderTests/testGeneralBatteryProtectionRequirementDefaultsAndToggle'
         "$project_root/Scripts/verify-app.sh" >/dev/null 2>&1
+        "$project_root/Scripts/verify-deployment.sh" >/dev/null 2>&1
         ;;
     REQ-008)
         "$project_root/Scripts/verify-safety.sh" >/dev/null 2>&1

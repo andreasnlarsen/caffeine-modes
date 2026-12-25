@@ -5,10 +5,12 @@ project_root="${0:A:h:h}"
 cd "$project_root"
 swift test --enable-code-coverage >/dev/null
 
-test_binary="$(find .build -path '*debug/CaffeineModesPackageTests.xctest/Contents/MacOS/CaffeineModesPackageTests' -type f | head -1)"
-profile="$(find .build -path '*debug/codecov/default.profdata' -type f | head -1)"
-test -n "$test_binary"
-test -n "$profile"
+coverage_path="$(swift test --show-codecov-path)"
+profile="${coverage_path:h}/default.profdata"
+test -f "$profile"
+test_binaries=("${coverage_path:h:h}"/*.xctest/Contents/MacOS/*(N.))
+test "${#test_binaries}" -eq 1
+test_binary="${test_binaries[1]}"
 
 report="$(xcrun llvm-cov report "$test_binary" -instr-profile="$profile" -ignore-filename-regex='Tests/|Sources/CaffeineModesApp/|Sources/CaffeineModesAppSupport/|\.build/')"
 line_coverage="$(print -r -- "$report" | awk '/^TOTAL/ {gsub(/%/, "", $(NF-3)); print $(NF-3)}')"

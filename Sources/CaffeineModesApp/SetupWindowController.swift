@@ -235,13 +235,6 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTo
         toolbar.selectedItemIdentifier = selectedPane.identifier
     }
 
-    /// On current macOS, live WindowServer captures show the selected
-    /// preference-toolbar capsule re-resolving on its own when the app's
-    /// appearance changes; the earlier stale-capsule diagnosis came from
-    /// offscreen `cacheDisplay` renders, which rasterize the glass capsule as
-    /// an opaque white fallback and are not evidence of on-screen state. The
-    /// rebuild stays as a low-cost guarantee for older supported systems that
-    /// cannot be re-verified from this machine.
     private func rebuildToolbarForAppearanceChange() {
         guard window?.toolbar != nil else { return }
         configureToolbar()
@@ -317,7 +310,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTo
     // MARK: - General
 
     private func makeGeneralView() -> NSView {
-        let intro = detailText("After you unlock, Caffeine Modes asks before it changes Amphetamine.")
+        let intro = detailText("After you unlock during Night or Travel, Caffeine Modes asks before switching modes.")
 
         let unlockLabel = NSTextField(labelWithString: "Suggested action after unlock")
         unlockLabel.font = .systemFont(ofSize: NSFont.systemFontSize, weight: .medium)
@@ -346,8 +339,8 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTo
         batteryStack.alignment = .leading
         batteryStack.spacing = 8
 
-        let workLidNote = detailText(
-            "Starting Work turns off Amphetamine’s closed-display mode, so the lid follows normal macOS behavior. That includes sessions you start in Amphetamine yourself."
+        let workNote = detailText(
+            "Work stops when you quit Caffeine Modes. Below \(WorkPowerSource.minimumBatteryPercent)% charge, Work runs only on external power. The lid follows normal macOS behavior. Work leaves Amphetamine’s settings unchanged."
         )
 
         let stack = NSStackView(views: [
@@ -357,7 +350,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTo
             separator(),
             batteryStack,
             separator(),
-            workLidNote
+            workNote
         ])
         return paneStack(stack, spacing: 20)
     }
@@ -471,7 +464,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTo
 
     private func makeSetupView() -> NSView {
         let intro = secondaryText(SetupStatusPresentation.intro)
-        let allModes = groupBlock(
+        let amphetamine = groupBlock(
             title: SetupStatusPresentation.coreGroupTitle,
             rows: [amphetamineRow, automationRow, triggersRow]
         )
@@ -494,7 +487,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTo
         footer.addView(checkAgainButton, in: .trailing)
         footer.widthAnchor.constraint(equalToConstant: SettingsLayout.contentWidth).isActive = true
 
-        let stack = NSStackView(views: [intro, allModes, awayModes, separator(), footer])
+        let stack = NSStackView(views: [intro, amphetamine, awayModes, separator(), footer])
         let view = paneStack(stack, spacing: 16)
         allRows.forEach {
             $0.widthAnchor.constraint(equalToConstant: SettingsLayout.contentWidth).isActive = true
@@ -576,9 +569,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTo
         }
     }
 
-    /// Applies the presentation without resizing the window. `makeSetupView`
-    /// must use this: resizing reads the lazy `setupView`, which would re-enter
-    /// its initializer and recurse.
+    // Resizing here would read lazy setupView while makeSetupView is still initializing it.
     private func apply(_ presentation: SetupStatusPresentation) {
         completionCoordinator.update(isComplete: presentation.isComplete)
         let action = #selector(rowActionTapped(_:))
@@ -613,12 +604,16 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTo
             open("https://apps.apple.com/app/amphetamine/id937984704")
         case .openAutomationSettings:
             open("x-apple.systempreferences:com.apple.preference.security?Privacy_Automation")
+        case .openFilesAndFolders:
+            open("x-apple.systempreferences:com.apple.preference.security?Privacy_FilesAndFolders")
         case .openLockScreenSettings:
             open("x-apple.systempreferences:com.apple.Lock-Screen-Settings.extension")
         case .disableTriggers:
             confirmAndDisableTriggers()
         case .getPowerProtect:
             open("https://github.com/x74353/Amphetamine-Power-Protect")
+        case .getPowerProtectForSix:
+            open("https://github.com/x74353/Amphetamine/blob/main/README.md")
         case .openAmphetamine:
             openAmphetamine()
         }
@@ -674,9 +669,9 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTo
 
         let notes = NSStackView(views: [
             detailText("Night keeps all connected displays off. Travel does not."),
-            detailText("If a display turns on while your Mac is locked, Night turns it off again. Travel does nothing."),
+            detailText("If a display turns on while your Mac is locked, Work and Night turn it off again. Travel lets macOS decide."),
             detailText("Unplugging or reconnecting a display does not stop Travel or its timer."),
-            detailText("When you require battery protection, Amphetamine ends Night and Travel at that battery level."),
+            detailText("With battery protection on, Night and Travel stop below the limit, even when plugged in."),
             detailText("No mode keeps your network connected."),
             detailText("Works with displays and docks that already work normally with macOS and Amphetamine."),
             detailText("Night and Travel can make a closed Mac hot. Do not run a closed Mac inside an enclosed bag.")
@@ -836,6 +831,16 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate, NSTo
             self.activity = .idle
             self.beginRefresh(userInitiated: true)
         }
+    }
+
+    func updateDiagnosticAvailability(for snapshot: ModeSnapshot) {
+        guard selectedPane == .developer, activity == .idle, var report = latestReport,
+              report.nativeWorkIsActive != (snapshot.requestedMode == .work) else { return }
+        report.nativeWorkIsActive = snapshot.requestedMode == .work
+        report.amphetamineSessionIsActive = snapshot.observedState?.sessionIsActive
+        report.developerDiagnosticIsActive = snapshot.ownershipMarker?.purpose == .readinessTest
+        latestReport = report
+        renderDeveloperStatus(report)
     }
 
     private func renderDeveloperStatus(_ report: SetupReport) {

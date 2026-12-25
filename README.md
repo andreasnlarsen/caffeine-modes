@@ -1,16 +1,16 @@
 # Caffeine Modes
 
-Caffeine Modes is a small native macOS menu-bar controller for Amphetamine 5.3.2 or later.
+Caffeine Modes is a Mac menu-bar app. Work uses macOS directly. Night and Travel use Amphetamine 5.3.2.
 
-It gives you three policies:
+Choose a mode from the menu bar.
 
-- Work keeps the Mac and all connected displays awake. The lid follows normal macOS behavior.
+- Work keeps the Mac and all connected displays awake while you use it. When you lock the Mac, its displays can go dark and stay dark. The lid follows normal macOS behavior.
 - Night turns off all connected displays and keeps the locked Mac working. After you unlock, choose Off or Work.
 - Travel locks the Mac and keeps it working for 30, 60, 90, or 120 minutes. Displays can wake or reconnect without stopping Travel. After you unlock, choose Off or Work. Amphetamine's timer still ends Travel.
 
 Battery protection is required by default at 15%. Night and Travel start only when Amphetamine is set to end sessions at 15%, without a prompt or power-adapter exception. Amphetamine owns the cutoff, so it still works if Caffeine Modes stops.
 
-Starting Work turns off Amphetamine's closed-display mode, so the lid follows normal macOS behavior. That default stays off for sessions you start in Amphetamine yourself, until you enable it again in Amphetamine.
+Work runs below 15% when macOS reports AC power. On battery, it stops below 15%. Unplug at 12% and Work stops immediately. Unplug at 50% and Work continues. If the power source cannot be verified, Work stops. Reconnecting power never restarts it automatically. Work ends when you quit Caffeine Modes and leaves Amphetamine’s session defaults unchanged.
 
 While the lid is closed, you can replace an active Night, Travel, or other closed-display session only when Caffeine Modes detects external power and an active external display. Normal macOS clamshell requirements still apply. Otherwise, open the lid before you start Work, Night, or Travel. Off always remains available.
 
@@ -19,6 +19,8 @@ Night and Travel can create heat when the Mac is closed. Do not run a Mac in an 
 Free and open source under the [MIT licence](LICENSE).
 
 ## Install
+
+For protected Night and Travel on macOS 27, keep Amphetamine 5.3.2 and its matching Power Protect. Setup recognizes the [Amphetamine 6 beta and its separate helper](https://github.com/x74353/Amphetamine). It cannot yet verify the new battery settings, so protected sessions stay blocked on version 6. The [PowerProtect 3 installer removes the version 5 helper](https://github.com/x74353/Amphetamine/releases/tag/amphetamine-5-v5.3.3-alpha.1).
 
 1. Install [Amphetamine from the Mac App Store](https://apps.apple.com/app/amphetamine/id937984704).
 2. Open Amphetamine once.
@@ -40,6 +42,7 @@ Caffeine Modes does not request Accessibility access. It has no analytics, telem
 ## Daily use
 
 - Select Off to restore normal sleep behavior. Confirm if Amphetamine has an active session.
+- Work continues if you quit Amphetamine. Starting Work or checking the menu leaves Amphetamine closed. Night, Travel and Setup can open it.
 - Select Work for normal desk work.
 - Select Night before overnight work.
 - Select Travel and a duration before a short move.
@@ -50,9 +53,9 @@ In Settings > General, choose the battery protection that Night and Travel requi
 
 Confirm every Work, Night, or Travel start. Amphetamine does not provide a stable session identity. Your confirmation also allows the new mode to replace a session that appears between the safety check and the start command.
 
-Caffeine Modes also asks before it ends or replaces an active session, even when the policy matches the selected mode. A replacement alert names the mode that will start. Night says that all connected displays will turn off and the Mac will lock. Travel says that the Mac will lock for the selected time and that displays can turn back on.
+Caffeine Modes also asks before it ends or replaces an active Amphetamine session, even when the policy matches the selected mode. A replacement alert names the mode that will start. Night says that all connected displays will turn off and the Mac will lock. Travel says that the Mac will lock for the selected time and that displays can turn back on.
 
-If a key press shows the lock screen during Night, stay locked. Night turns the displays off again after 30 seconds. Press Escape to turn them off sooner when macOS allows it. Travel does not turn a display off again after it wakes. When you unlock Night or Travel, Caffeine Modes suggests Off or Work. You must confirm before it changes Amphetamine. Change the suggestion in Settings.
+If a key press shows the lock screen during Night, stay locked. Night turns the displays off again 30 seconds after your last key or mouse input. Press Escape to turn them off sooner. If an app lights the display while nobody touches the Mac, Night turns it off again after about one second, and the menu names the app. A locked Mac in Work follows the same rule. Travel does not turn a display off again after it wakes. When you unlock Night or Travel, Caffeine Modes suggests Off or Work. You must confirm before it changes Amphetamine. Change the suggestion in Settings.
 
 When you quit Caffeine Modes with an active Amphetamine session, choose one action:
 
@@ -101,13 +104,13 @@ The default requirement is On at 15%. Before Night or Travel starts, Caffeine Mo
 
 Night and Travel stop before they change Amphetamine when any value does not match or cannot be read. Work and Off remain available.
 
-Amphetamine owns the actual battery cutoff. Caffeine Modes does not watch the battery or send a second automatic end command. This prevents two controllers from racing and keeps the cutoff active if Caffeine Modes quits or crashes.
+Amphetamine owns the cutoff for Night and Travel. Caffeine Modes never sends a second automatic end command. This prevents two controllers from racing and keeps the cutoff active if Caffeine Modes quits or crashes.
 
 ### Does Caffeine Modes change Amphetamine's battery settings?
 
 No. Amphetamine does not expose a supported AppleScript command for these settings. Caffeine Modes reads the local Session Defaults and opens Amphetamine when they need attention. You make the change in Amphetamine.
 
-The Amphetamine setting is global for non-Trigger sessions. It can also end Work and sessions that you start in Amphetamine. Turning off the Caffeine Modes requirement only stops the preflight check. It does not turn off Amphetamine's own battery limit.
+The Amphetamine setting is global for non-Trigger sessions. It also applies to sessions you start in Amphetamine. Work uses its own fixed 15% limit on battery. Turning off the Caffeine Modes requirement only stops the preflight check. It does not turn off Amphetamine's own battery limit.
 
 ### What if I unplug a separate charger but keep the display connected?
 
@@ -123,9 +126,9 @@ A task can still fail if it needs a removed disk, device, network adapter, or ne
 
 ### How is Night different from Work plus Lock and Escape?
 
-Work tells Amphetamine to keep the displays awake. It also restores normal macOS lid behavior. Lock and Escape can hide the screen, but Work is not the supported display-sleep policy.
+Work keeps the displays awake while you use the Mac and follows normal macOS lid behavior. Lock and Escape stays dark in Work: if an app lights a display while the Mac is locked, Caffeine Modes turns it off again. Work still lets a closed Mac sleep when you undock it.
 
-Night allows display sleep, enables closed-display work, locks the Mac, and requests display sleep only after it verifies the full policy. If the lock screen appears again while Night stays locked, Caffeine Modes requests display sleep again after 30 seconds.
+Night also enables closed-display work, locks the Mac for you, and turns every display off as part of starting. Use Night when a closed or undocked Mac must keep working.
 
 ### What if an app asks to keep a display on during Travel?
 
@@ -143,14 +146,15 @@ Requirements:
 
 - macOS 13 or later.
 - Xcode with Swift 6.
-- Amphetamine 5.3.2 or later for live acceptance tests.
+- Amphetamine 5.3.2 for live Night and Travel checks.
+- `ripgrep` for the repository checks.
 
-Run the read-only test and build gates:
+Run the test and build checks in a development checkout. Building replaces the app under `build/`.
 
 ```sh
-swift test --enable-code-coverage
 Scripts/verify-coverage.sh
 Scripts/verify-app.sh
+Scripts/verify-deployment.sh
 Scripts/verify-safety.sh
 ```
 
@@ -164,42 +168,18 @@ Scripts/verify-requirement.sh REQ-004
 
 Success prints exactly `PASS REQ-004`.
 
-## Release credentials
+## Deploy and publish
 
-The release needs a valid `Developer ID Application: LEAD MEDIA AS (D79LWN85PJ)` identity in the login Keychain. Create or install it through Xcode’s Accounts settings.
-
-The scripts reuse the existing LEAD MEDIA AS Keychain profile `notchfocus-notary`. If that profile is removed, create it again in your own visible Terminal. Do not put the app-specific password in this repository or in shell history:
+Follow the [release runbook](docs/release-runbook.md) to build, install locally, publish the notarized DMG, update Homebrew or recover a failed release. The installed and published versions can differ.
 
 ```sh
-xcrun notarytool store-credentials "notchfocus-notary" \
-  --apple-id "YOUR_APPLE_ID" \
-  --team-id "D79LWN85PJ"
+Scripts/verify-live.sh --local
+Scripts/verify-live.sh --published
 ```
 
-The command asks for the app-specific password through its prompt. Then verify the local prerequisites:
+The first checks the running copy in Applications. The second checks the latest GitHub release against this commit and compares the downloaded DMG with the public Homebrew cask.
 
-```sh
-Scripts/check-release-prerequisites.sh
-```
-
-Build, sign, package, notarize, staple, and verify:
-
-```sh
-APP_VERSION=1.2.1 BUILD_NUMBER=9 Scripts/release.sh
-APP_VERSION=1.2.1 Scripts/verify-release.sh
-```
-
-Release artifacts stay under `dist/` and are ignored by Git.
-
-## Publishing a release
-
-The repository is public at `https://github.com/andreasnlarsen/caffeine-modes`. After the two commands above pass:
-
-1. Tag the commit the DMG was built from as `v<version>` and push the tag.
-2. Create the GitHub release for that tag and attach `dist/Caffeine-Modes-<version>.dmg`.
-3. In `andreasnlarsen/homebrew-tap`, set `version` and `sha256` in `Casks/caffeine-modes.rb` to the new DMG and push.
-
-To update an installed copy: `brew upgrade --cask caffeine-modes`. To remove it: `brew uninstall --cask caffeine-modes`. Turn the mode Off first, because removing the app does not end an Amphetamine session.
+To update a Homebrew installation, run `brew upgrade --cask caffeine-modes`. Select Off before removing the app with `brew uninstall --cask caffeine-modes`. Removing Caffeine Modes leaves an active Amphetamine session running.
 
 ## Repository structure
 
@@ -210,7 +190,7 @@ To update an installed copy: `brew upgrade --cask caffeine-modes`. To remove it:
 - `Resources`: App metadata and entitlements.
 - `Scripts`: Build, requirement, performance, and release gates.
 - `SPEC.md`: The one active implementation contract.
-- `archive/specs`: Superseded contracts only.
+- `docs/release-runbook.md` covers deployment, verification and recovery.
 
 ## Live acceptance check
 
@@ -226,9 +206,11 @@ For each setup, start from Off. Verify that Work does not lock or turn off a dis
 
 For Travel, also disconnect the closed Mac, move it, and reconnect it at a new location. Verify both an external-display reconnect and opening the built-in display. Verify that the timer continues and the display can stay on. This check does not prove network continuity.
 
-Check the closed-lid replacement rule separately:
+With the Mac open and charging below 15%, start Work. Check that Night and Travel both report the charge and limit without ending Work. Disconnect the charger. Verify Work turns off and remains off after reconnection. Repeat at 15% or higher and verify Work stays active when unplugged.
 
-1. Connect power and a working external display. Turn Off Amphetamine. Enable its closed-display default. Keep the Mac closed. Start Work. Verify that Work starts, the external display stays on, and Amphetamine's closed-display default turns off.
+Check the closed-lid replacement rule separately.
+
+1. Connect power and a working external display. Turn Off Amphetamine. Enable its closed-display default. Keep the Mac closed. Start Work. Verify that Work starts, the external display stays on, and Amphetamine's closed-display default stays unchanged.
 2. With power and the external display still connected, start Night. Switch to Travel, then Work. Verify that each confirmed switch succeeds and the Mac stays awake.
 3. Start Night again. Remove power while the lid stays closed. Try Work, Night, and Travel. Verify that each choice names the current session, changes nothing, and asks you to open the lid.
 4. Open the lid. Switch through Work, Night, Travel, and Off. Verify that every confirmed switch succeeds.
@@ -239,4 +221,4 @@ After the nine mode and screen-setup checks, select Off before you put the Mac i
 
 The performance check measures the app’s accumulated CPU time across a 60-second window. It uses macOS `footprint` for memory charged to the app. It does not use RSS because RSS also counts clean shared system-library pages.
 
-Version 1 uses manual DMG updates.
+For updates, use the same Homebrew or DMG installation method you started with.

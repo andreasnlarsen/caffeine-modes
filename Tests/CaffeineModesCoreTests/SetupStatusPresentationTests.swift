@@ -56,7 +56,9 @@ final class SetupStatusPresentationTests: XCTestCase {
 
         XCTAssertEqual(presentation.amphetamine.indicator, .needsAction)
         XCTAssertEqual(presentation.amphetamine.action, .getAmphetamine)
-        XCTAssertTrue(presentation.amphetamine.detail.contains("Install"))
+        XCTAssertEqual(presentation.amphetamine.detail, "Install Amphetamine for Night and Travel.")
+        XCTAssertTrue(SetupStatusPresentation.intro.contains("Work runs without Amphetamine"))
+        XCTAssertTrue(SetupStatusPresentation.intro.contains("sessions and Triggers"))
         XCTAssertEqual(presentation.automation.indicator, .notChecked)
         XCTAssertEqual(presentation.batteryProtection.indicator, .notChecked)
         XCTAssertEqual(presentation.batteryProtection.detail, "Install Amphetamine first.")
@@ -144,7 +146,7 @@ final class SetupStatusPresentationTests: XCTestCase {
     func testBatteryProtectionReadyMismatchUnavailableAndDisabledStates() {
         let ready = SetupStatusPresentation.make(report: makeReport()).batteryProtection
         XCTAssertEqual(ready.indicator, .complete)
-        XCTAssertEqual(ready.detail, "Amphetamine ends sessions at 15%.")
+        XCTAssertEqual(ready.detail, "Night and Travel stop below 15%, even when plugged in.")
         XCTAssertNil(ready.action)
 
         let mismatchStatus = BatteryProtectionStatus(
@@ -163,7 +165,7 @@ final class SetupStatusPresentationTests: XCTestCase {
         XCTAssertEqual(mismatch.action, .openAmphetamine)
         XCTAssertEqual(
             mismatch.detail,
-            "In Session Defaults: end at 15%, no prompt, keep ‘Ignore charge’ off."
+            "Change the limit from 10% to 15%. Turn off ‘Ignore charge (%) if power adapter is connected’."
         )
 
         let unavailable = SetupStatusPresentation.make(
@@ -189,6 +191,19 @@ final class SetupStatusPresentationTests: XCTestCase {
         XCTAssertNil(disabled.action)
     }
 
+    func testBatteryDataAccessDenialOpensFilesAndFolders() {
+        var report = makeReport()
+        report.batteryProtection.observation = .accessDenied
+        let row = SetupStatusPresentation.make(report: report).batteryProtection
+        XCTAssertEqual(row.indicator, .needsAction)
+        XCTAssertEqual(row.action, .openFilesAndFolders)
+        XCTAssertTrue(row.detail.contains("Caffeine Modes"))
+        XCTAssertTrue(row.detail.contains("~/Library/Containers/com.if.Amphetamine/Data"))
+        XCTAssertTrue(row.detail.contains("Check Again"))
+        XCTAssertTrue(row.detail.contains("Night and Travel stay blocked"))
+        XCTAssertFalse(DeveloperDiagnosticAvailability.make(report: report).isEnabled)
+    }
+
     func testDeveloperDiagnosticNeverBlocksSetup() {
         let failedOrUnused = SetupStatusPresentation.make(
             report: makeReport(developerDiagnosticPassed: false)
@@ -203,6 +218,12 @@ final class SetupStatusPresentationTests: XCTestCase {
     }
 
     func testDeveloperDiagnosticRequiresVerifiedOff() {
+        var working = makeReport(amphetamineSessionIsActive: false)
+        working.nativeWorkIsActive = true
+        XCTAssertEqual(
+            DeveloperDiagnosticAvailability.make(report: working),
+            DeveloperDiagnosticAvailability(isEnabled: false, blockedStatus: "Turn Off Work first")
+        )
         XCTAssertEqual(
             DeveloperDiagnosticAvailability.make(report: nil),
             DeveloperDiagnosticAvailability(

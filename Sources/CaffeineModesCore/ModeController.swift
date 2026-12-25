@@ -1,6 +1,12 @@
 import Foundation
 
 public final class ModeController: ModeControlling {
+    private let nativeWork: NativeWorkControlling
+    private enum WorkSession {
+        case inactive(reason: String? = nil)
+        case active(OwnedSessionSignature)
+    }
+    private var workSession = WorkSession.inactive()
     private let amphetamine: AmphetamineControlling
     private let screenLock: ScreenLockPolicyChecking
     private let screenLockState: ScreenLockStateInspecting
@@ -11,6 +17,7 @@ public final class ModeController: ModeControlling {
     private let store: ModeStateStoring
     private let batteryProtection: AmphetamineBatteryProtectionInspecting
     private let batteryProtectionRequirement: BatteryProtectionRequirementStoring
+    private let batteryLevel: BatteryLevelInspecting
     private let clock: TimeProviding
     private let monotonicClock: MonotonicTimeProviding
     private let safetyPollWaiter: SafetyPollWaiting
@@ -19,12 +26,11 @@ public final class ModeController: ModeControlling {
     private let mutationRecoveryReserve: TimeInterval = 0.5
     private let safetyPollInterval: TimeInterval = 0.05
     private var lastMutationFailure: String?
-    // Serializes every public entry point so the setup window can run its
-    // checks and the bounded readiness action off the main thread without
-    // racing menu-driven calls. No public method calls another public method.
+    // Entry points share a nonrecursive lock across the setup, menu and lifecycle queues.
     private let entryLock = NSLock()
 
     public init(
+        nativeWork: NativeWorkControlling,
         amphetamine: AmphetamineControlling,
         screenLock: ScreenLockPolicyChecking,
         screenLockState: ScreenLockStateInspecting,
@@ -35,12 +41,14 @@ public final class ModeController: ModeControlling {
         store: ModeStateStoring,
         batteryProtection: AmphetamineBatteryProtectionInspecting,
         batteryProtectionRequirement: BatteryProtectionRequirementStoring,
+        batteryLevel: BatteryLevelInspecting = UnknownBatteryLevel(),
         clock: TimeProviding = SystemTimeProvider(),
         monotonicClock: MonotonicTimeProviding = SystemMonotonicTimeProvider(),
         safetyPollWaiter: SafetyPollWaiting = SystemSafetyPollWaiter(),
         operationTimeout: TimeInterval = 2,
         readinessTimeout: TimeInterval = 45
     ) {
+        self.nativeWork = nativeWork
         self.amphetamine = amphetamine
         self.screenLock = screenLock
         self.screenLockState = screenLockState
@@ -51,11 +59,68 @@ public final class ModeController: ModeControlling {
         self.store = store
         self.batteryProtection = batteryProtection
         self.batteryProtectionRequirement = batteryProtectionRequirement
+        self.batteryLevel = batteryLevel
         self.clock = clock
         self.monotonicClock = monotonicClock
         self.safetyPollWaiter = safetyPollWaiter
         self.operationTimeout = operationTimeout
         self.readinessTimeout = readinessTimeout
+    }
+
+    private var workMarker: OwnedSessionSignature? {
+        if case let .active(marker) = workSession { return marker }
+        return nil
+    }
+
+    private func requireWorkPower() throws {
+        switch nativeWork.powerSource() {
+        case .external: return
+        case let .battery(percent):
+            let limit = WorkPowerSource.minimumBatteryPercent
+            guard percent >= limit else {
+                throw ModeControlError.batteryBelowProtectionLimit(
+                    mode: .work, chargePercent: percent, limitPercent: limit
+                )
+            }
+        case .unavailable:
+            throw ModeControlError.backend("Work needs a power source that macOS can verify. Check your charger or battery.")
+        }
+    }
+
+    private func maintainWork() throws {
+        try requireWorkPower()
+        let unlocked = (try? screenLockState.screenIsLocked()) == false
+        try nativeWork.maintain(keepDisplayAwake: unlocked)
+    }
+
+    private func stopWork(reason: String? = nil) {
+        nativeWork.stop()
+        workSession = .inactive(reason: reason)
+    }
+
+    private func refreshWork() {
+        guard workMarker != nil else { return }
+        do {
+            try maintainWork()
+        } catch {
+            stopWork(reason: "Work stopped. \(error.localizedDescription)")
+        }
+    }
+
+    public func updateWorkForSystemEvent() -> Bool {
+        entryLock.lock()
+        defer { entryLock.unlock() }
+        guard workMarker != nil else { return false }
+        refreshWork()
+        return workMarker == nil
+    }
+
+    private func snapshotWithoutAmphetamineSession(_ state: AmphetamineState?) -> ModeSnapshot {
+        finalizeVerifiedOff()
+        if case let .inactive(reason) = workSession {
+            return snapshot(.off, state, .ready, detail: reason)
+        }
+        return snapshot(.work, state, .ready, marker: workMarker)
     }
 
     public func reconcile() -> ModeSnapshot {
@@ -65,6 +130,17 @@ public final class ModeController: ModeControlling {
     }
 
     private func reconcile(deadline: OperationDeadline) -> ModeSnapshot {
+        refreshWork()
+        if store.ownedSessionSignature?.mode == .work {
+            store.ownedSessionSignature = nil
+        }
+        if case .inactive(.some) = workSession, !amphetamine.isRunning {
+            return snapshotWithoutAmphetamineSession(nil)
+        }
+        if let marker = workMarker, !amphetamine.isRunning || !amphetamine.isInstalled
+            || !VersionSupport.isSupported(amphetamine.installedVersion) {
+            return snapshot(.work, nil, .ready, marker: marker)
+        }
         guard amphetamine.isInstalled else {
             return snapshot(.off, nil, .amphetamineMissing, detail: ModeControlError.amphetamineMissing.localizedDescription)
         }
@@ -72,22 +148,31 @@ public final class ModeController: ModeControlling {
             let error = ModeControlError.unsupportedVersion(found: amphetamine.installedVersion)
             return snapshot(.off, nil, .unsupportedVersion, detail: error.localizedDescription)
         }
+        guard amphetamine.isRunning else {
+            return snapshotWithoutAmphetamineSession(.inactive)
+        }
 
         do {
             let state = try readAmphetamineState(deadline: deadline)
             if !state.sessionIsActive {
-                store.ownedSessionSignature = nil
-                store.lastRequestedMode = .off
-                lastMutationFailure = nil
-                return snapshot(.off, state, .ready)
+                return snapshotWithoutAmphetamineSession(state)
             }
-            if let lastMutationFailure {
+            if workMarker != nil { stopWork() }
+            workSession = .inactive()
+            if let failure = lastMutationFailure {
                 if let signature = store.ownedSessionSignature,
-                   !stateMatchesOwnedSignature(state, signature: signature) {
-                    store.ownedSessionSignature = nil
+                   signature.purpose == .activeMode,
+                   stateMatchesOwnedSignature(state, signature: signature) {
+                    // The caller already saw the error and the original session is still intact.
+                    lastMutationFailure = nil
+                } else {
+                    if let signature = store.ownedSessionSignature,
+                       !stateMatchesOwnedSignature(state, signature: signature) {
+                        store.ownedSessionSignature = nil
+                    }
+                    store.lastRequestedMode = .custom
+                    return snapshot(.custom, state, .backendMismatch, detail: failure)
                 }
-                store.lastRequestedMode = .custom
-                return snapshot(.custom, state, .backendMismatch, detail: lastMutationFailure)
             }
 
             guard var signature = store.ownedSessionSignature else {
@@ -146,10 +231,10 @@ public final class ModeController: ModeControlling {
                 return snapshot(.custom, state, .backendMismatch, detail: "The Travel session is active after its expected expiry.")
             }
 
-            guard stateMatchesOwnedSignature(state, signature: signature) else {
+            if let problem = state.mismatch(for: signature.mode, check: .ongoing(clock.now)) {
                 store.ownedSessionSignature = nil
                 store.lastRequestedMode = .custom
-                return snapshot(.custom, state, .conflicted, detail: "The active Amphetamine session does not match a stored Caffeine Modes projection.")
+                return snapshot(.custom, state, .conflicted, detail: problem)
             }
 
             store.lastRequestedMode = signature.mode
@@ -161,6 +246,9 @@ public final class ModeController: ModeControlling {
                 marker: signature
             )
         } catch {
+            if let marker = workMarker {
+                return snapshot(.work, nil, .ready, detail: error.localizedDescription, marker: marker)
+            }
             return snapshotFrom(error: error)
         }
     }
@@ -173,8 +261,15 @@ public final class ModeController: ModeControlling {
         defer { entryLock.unlock() }
         let deadline = makeDeadline()
         try validate(mode)
+        if mode == .off, workMarker != nil {
+            stopWork()
+            return reconcile(deadline: deadline)
+        }
         let before = reconcile(deadline: deadline)
-        let preflightState = try preflight(mode, deadline: deadline)
+        if mode == .work { try requireWorkPower() }
+        let preflightState = mode == .work && (!amphetamine.isInstalled || !amphetamine.isRunning)
+            ? AmphetamineState.inactive
+            : try preflight(mode, deadline: deadline)
         let preflightMatchesStoredSignature = before.ownershipMarker.map {
             stateMatchesOwnedSignature(preflightState, signature: $0)
         } ?? false
@@ -203,6 +298,14 @@ public final class ModeController: ModeControlling {
 
         do {
             var startState = preflightState
+            if mode != .work, workMarker != nil {
+                if mode.policy.requiresBatteryProtection {
+                    try requireBatteryProtection(for: mode, deadline: deadline)
+                }
+                _ = try remainingMutationTime(deadline)
+                stopWork()
+            }
+            if mode != .work { workSession = .inactive() }
             if targetMode != .off, startState.sessionIsActive {
                 try requireSafeContextBeforeReplacingActiveClosedDisplaySession(
                     startState,
@@ -212,6 +315,7 @@ public final class ModeController: ModeControlling {
                 if targetMode.policy.requiresBatteryProtection {
                     try requireBatteryProtection(for: targetMode, deadline: deadline)
                 }
+                if targetMode == .work { try requireWorkPower() }
                 preStartMutationWasAttempted = true
                 try endAmphetamineSession(deadline: deadline)
                 startState = try readAmphetamineState(deadline: deadline)
@@ -224,14 +328,6 @@ public final class ModeController: ModeControlling {
                 store.ownedSessionSignature = nil
                 store.lastRequestedMode = .custom
             }
-            if targetMode == .work {
-                preStartMutationWasAttempted = preStartMutationWasAttempted
-                    || startState.closedDisplayModeEnabled
-                startState = try prepareInactiveClosedDisplayDefault(
-                    startState,
-                    deadline: deadline
-                )
-            }
 
             switch targetMode {
             case .off:
@@ -240,18 +336,23 @@ public final class ModeController: ModeControlling {
                     try endAmphetamineSession(deadline: deadline)
                 }
             case .work:
-                sessionStartWasAttempted = true
-                try amphetamine.startInfiniteSession(
-                    displaySleepAllowed: false,
-                    timeout: try remainingMutationTime(deadline)
-                )
-                sessionStartCompleted = true
-                let startedMode = modeAnchoredAfterConfirmedStart(targetMode)
-                fallbackCleanupSignature = persistProvisionalCleanupSignature(
-                    for: startedMode,
-                    preflightState: startState
-                )
-                try checkDeadline(deadline)
+                do {
+                    try checkDeadline(deadline)
+                    try maintainWork()
+                    let observed = amphetamine.isInstalled && amphetamine.isRunning
+                        ? try readAmphetamineState(deadline: deadline) : nil
+                    guard observed?.sessionIsActive != true else {
+                        throw ModeControlError.verificationFailed("An Amphetamine session started while Work was starting. It was left running.")
+                    }
+                    guard observed?.triggersEnabled != true else { throw ModeControlError.triggersEnabled }
+                    try requireWorkPower()
+                    try checkDeadline(deadline)
+                    workSession = .active(OwnedSessionSignature(mode: .work, startedAt: clock.now))
+                    return snapshotWithoutAmphetamineSession(observed)
+                } catch {
+                    stopWork()
+                    throw error
+                }
             case .night:
                 try requireBatteryProtection(for: targetMode, deadline: deadline)
                 sessionStartWasAttempted = true
@@ -307,11 +408,7 @@ public final class ModeController: ModeControlling {
 
             let observed = try readAmphetamineState(deadline: deadline)
             let committedMode = modeAnchoredToObservedTimer(targetMode, observed: observed)
-            guard stateMatchesRequestedMode(observed, mode: committedMode),
-                  observedTravelDurationMatchesRequest(observed, mode: targetMode)
-            else {
-                throw ModeControlError.verificationFailed("Amphetamine did not reach the requested \(mode.displayName) state.")
-            }
+            try verifySession(observed, for: targetMode, check: .start)
 
             let marker: OwnedSessionSignature?
             if committedMode == .off {
@@ -445,11 +542,12 @@ public final class ModeController: ModeControlling {
             automation: automation,
             triggers: triggers,
             screenLock: screenLockState,
-            powerProtect: powerProtect.inspect(),
+            powerProtect: powerProtect.inspect(for: AmphetamineGeneration(version: version)),
             batteryProtection: batteryProtectionStatus,
             developerDiagnosticPassed: store.closedDisplayReadinessPassed,
             developerDiagnosticIsActive: developerDiagnosticIsActive,
-            amphetamineSessionIsActive: sessionIsActive
+            amphetamineSessionIsActive: sessionIsActive,
+            nativeWorkIsActive: workMarker != nil
         )
     }
 
@@ -478,8 +576,11 @@ public final class ModeController: ModeControlling {
         entryLock.lock()
         defer { entryLock.unlock() }
         let preflightDeadline = makeDeadline()
+        guard workMarker == nil else {
+            throw ModeControlError.verificationFailed("Turn Work off before the diagnostic.")
+        }
         let preflightState = try preflight(.work, deadline: preflightDeadline)
-        guard powerProtect.inspect().isReady else {
+        guard powerProtect.inspect(for: AmphetamineGeneration(version: amphetamine.installedVersion)).isReady else {
             throw ModeControlError.powerProtectMissing
         }
         let current = reconcile(deadline: preflightDeadline)
@@ -520,11 +621,7 @@ public final class ModeController: ModeControlling {
             try checkDeadline(deadline)
             let state = try readAmphetamineState(deadline: deadline)
             let committedMode = modeAnchoredToObservedTimer(targetMode, observed: state)
-            guard observedReadinessDurationMatchesRequest(state, mode: targetMode),
-                  stateMatchesReadinessSession(state, mode: committedMode)
-            else {
-                throw ModeControlError.verificationFailed("Amphetamine did not confirm closed-display mode.")
-            }
+            try verifySession(state, for: targetMode, check: .diagnostic)
             fallbackSignature = OwnedSessionSignature(
                 mode: committedMode,
                 startedAt: clock.now,
@@ -566,31 +663,30 @@ public final class ModeController: ModeControlling {
         return postUnlockChoiceSnapshot(current)
     }
 
-    public func resleepNightIfLocked(expectedOwnershipID: UUID?) throws -> ModeSnapshot {
+    public func sleepDisplaysIfLocked(expectedOwnershipID: UUID?) throws -> ModeSnapshot {
         entryLock.lock()
         defer { entryLock.unlock() }
         let deadline = makeDeadline()
         let current = reconcile(deadline: deadline)
+        let mode = current.requestedMode
         guard current.health == .ready,
-              current.requestedMode == .night,
+              mode.turnsDisplaysOffWhileLocked,
               let marker = current.ownershipMarker,
               marker.purpose == .activeMode,
               marker.id == expectedOwnershipID,
-              let observed = current.observedState,
-              stateMatchesOwnedSignature(observed, signature: marker)
+              ownsDisplaySession(current, marker: marker)
         else { return current }
 
         guard try screenLockState.screenIsLocked() else {
-            return postUnlockChoiceSnapshot(current)
+            return mode.isAwayMode ? postUnlockChoiceSnapshot(current) : current
         }
         let refreshed = reconcile(deadline: deadline)
         guard refreshed.health == .ready,
-              refreshed.requestedMode == .night,
+              refreshed.requestedMode == mode,
               let refreshedMarker = refreshed.ownershipMarker,
               refreshedMarker.id == marker.id,
               refreshedMarker.purpose == .activeMode,
-              let refreshedState = refreshed.observedState,
-              stateMatchesOwnedSignature(refreshedState, signature: refreshedMarker)
+              ownsDisplaySession(refreshed, marker: refreshedMarker)
         else { return refreshed }
         if refreshed.safety == .nightUnlocked {
             return postUnlockChoiceSnapshot(refreshed)
@@ -599,13 +695,27 @@ public final class ModeController: ModeControlling {
             return refreshed
         }
         guard try screenLockState.screenIsLocked() else {
-            return postUnlockChoiceSnapshot(refreshed)
+            return mode.isAwayMode ? postUnlockChoiceSnapshot(refreshed) : refreshed
+        }
+        // Sleeping monitors can disconnect, triggering another display change.
+        if displayState.currentState() == .allAsleep {
+            let safety = currentSafety(for: mode)
+            if safety == .nightUnlocked {
+                return postUnlockChoiceSnapshot(refreshed)
+            }
+            return snapshot(
+                refreshed.requestedMode,
+                refreshed.observedState,
+                refreshed.health,
+                safety: safety,
+                marker: refreshedMarker
+            )
         }
         do {
             try display.sleepDisplay(timeout: try remainingTime(deadline))
             try checkDeadline(deadline)
         } catch {
-            let safety = waitForReadySafety(for: .night, deadline: deadline)
+            let safety = waitForReadySafety(for: mode, deadline: deadline)
             if safety == .nightUnlocked {
                 return postUnlockChoiceSnapshot(refreshed)
             }
@@ -616,11 +726,11 @@ public final class ModeController: ModeControlling {
                 safety: safety,
                 detail: safety == .ready
                     ? nil
-                    : "Night is active, but Caffeine Modes could not verify that every display is off.",
+                    : "\(mode.displayName) is active, but Caffeine Modes could not verify that every display is off.",
                 marker: refreshedMarker
             )
         }
-        let safety = waitForReadySafety(for: .night, deadline: deadline)
+        let safety = waitForReadySafety(for: mode, deadline: deadline)
         if safety == .nightUnlocked {
             return postUnlockChoiceSnapshot(refreshed)
         }
@@ -692,6 +802,12 @@ public final class ModeController: ModeControlling {
         }
     }
 
+    private func ownsDisplaySession(_ current: ModeSnapshot, marker: OwnedSessionSignature) -> Bool {
+        if current.requestedMode == .work { return workMarker?.id == marker.id }
+        guard let observed = current.observedState else { return false }
+        return stateMatchesOwnedSignature(observed, signature: marker)
+    }
+
     private func postUnlockChoiceSnapshot(_ current: ModeSnapshot) -> ModeSnapshot {
         snapshot(
             current.requestedMode,
@@ -715,6 +831,10 @@ public final class ModeController: ModeControlling {
             return false
         }
         try requireAmphetamine()
+        guard amphetamine.isRunning else {
+            finalizeVerifiedOff()
+            return false
+        }
         let before = try readAmphetamineState(deadline: deadline)
         if !before.sessionIsActive {
             store.ownedSessionSignature = nil
@@ -745,7 +865,7 @@ public final class ModeController: ModeControlling {
             try endAmphetamineSession(deadline: deadline)
             let observed = try readAmphetamineState(deadline: deadline)
             guard !observed.sessionIsActive else {
-                throw ModeControlError.verificationFailed("Caffeine Modes could not verify Off, so it will remain open.")
+                throw ModeControlError.verificationFailed("Amphetamine still reports an active session. Caffeine Modes will stay open.")
             }
             finalizeVerifiedOff()
         } catch {
@@ -816,7 +936,7 @@ public final class ModeController: ModeControlling {
 
         if mode.policy.requiresBatteryProtection {
             try requireBatteryProtection(for: mode, deadline: deadline)
-            guard powerProtect.inspect().isReady else {
+            guard powerProtect.inspect(for: AmphetamineGeneration(version: amphetamine.installedVersion)).isReady else {
                 throw ModeControlError.powerProtectMissing
             }
         }
@@ -843,9 +963,25 @@ public final class ModeController: ModeControlling {
                 configuration: nil
             )
         }
-        let configuration = try batteryProtection.inspect(
-            timeout: try remainingTime(deadline)
-        )
+        guard AmphetamineGeneration(version: amphetamine.installedVersion) == .five else {
+            var status = BatteryProtectionStatus(requirement: requirement, configuration: nil)
+            status.observation = .unsupportedSettings
+            return status
+        }
+        let configuration: AmphetamineBatteryProtectionConfiguration?
+        do {
+            configuration = try batteryProtection.inspect(timeout: try remainingTime(deadline))
+        } catch AmphetaminePreferencesError.accessDenied {
+            try checkDeadline(deadline)
+            var status = BatteryProtectionStatus(
+                requirement: batteryProtectionRequirement.batteryProtectionRequirement,
+                configuration: nil
+            )
+            if status.requirement.isRequired {
+                status.observation = .accessDenied
+            }
+            return status
+        }
         try checkDeadline(deadline)
         return BatteryProtectionStatus(
             requirement: batteryProtectionRequirement.batteryProtectionRequirement,
@@ -858,35 +994,34 @@ public final class ModeController: ModeControlling {
         deadline: OperationDeadline
     ) throws {
         guard mode.policy.requiresBatteryProtection else { return }
-        guard try currentBatteryProtectionStatus(deadline: deadline).isReady else {
-            throw ModeControlError.batteryProtectionNotConfigured(mode)
+        let status = try currentBatteryProtectionStatus(deadline: deadline)
+        guard status.isReady else {
+            throw ModeControlError.batteryProtectionNotConfigured(mode, status)
+        }
+        if let error = lowBatteryError(for: mode, requirement: status.requirement) {
+            throw error
         }
     }
 
-    private func prepareInactiveClosedDisplayDefault(
-        _ state: AmphetamineState,
-        deadline: OperationDeadline
-    ) throws -> AmphetamineState {
-        guard !state.sessionIsActive else {
-            throw ModeControlError.verificationFailed(
-                "Amphetamine must be Off before Caffeine Modes prepares a new session."
-            )
-        }
-        guard case .inactiveDefault(enabled: true) = state.closedDisplayPolicy else {
-            return state
-        }
-        try amphetamine.setClosedDisplayMode(
-            enabled: false,
-            timeout: try remainingMutationTime(deadline)
+    private func lowBatteryError(
+        for mode: OperatingMode, requirement: BatteryProtectionRequirement
+    ) -> ModeControlError? {
+        guard requirement.isRequired, let charge = batteryLevel.currentChargePercent(),
+              charge < requirement.thresholdPercent else { return nil }
+        return .batteryBelowProtectionLimit(
+            mode: mode, chargePercent: charge, limitPercent: requirement.thresholdPercent
         )
-        try checkDeadline(deadline)
-        let observed = try readAmphetamineState(deadline: deadline)
-        guard !observed.sessionIsActive, !observed.closedDisplayModeEnabled else {
-            throw ModeControlError.verificationFailed(
-                "Amphetamine did not confirm its safe closed-display default."
-            )
+    }
+
+    private func verifySession(
+        _ state: AmphetamineState, for mode: OperatingMode, check: AmphetamineState.Check
+    ) throws {
+        guard var problem = state.mismatch(for: mode, check: check) else { return }
+        if !state.sessionIsActive, mode.policy.requiresBatteryProtection,
+           let error = lowBatteryError(for: mode, requirement: batteryProtectionRequirement.batteryProtectionRequirement) {
+            problem += " " + error.localizedDescription
         }
-        return observed
+        throw ModeControlError.verificationFailed(problem)
     }
 
     private func requireSafeContextBeforeReplacingActiveClosedDisplaySession(
@@ -969,7 +1104,7 @@ public final class ModeController: ModeControlling {
 
     private func sameModePolicy(_ lhs: OperatingMode, _ rhs: OperatingMode) -> Bool {
         switch (lhs, rhs) {
-        case (.work, .work), (.night, .night):
+        case (.night, .night):
             return true
         case let (.travel(lhsDuration, _), .travel(rhsDuration, _)):
             return lhsDuration == rhsDuration
@@ -1027,7 +1162,7 @@ public final class ModeController: ModeControlling {
         }
         let expectedState = AmphetamineState(
             sessionIsActive: true,
-            displaySleepAllowed: targetMode != .work,
+            displaySleepAllowed: true,
             closedDisplayModeEnabled: closedDisplayModeEnabled
                 ?? preflightState.closedDisplayModeEnabled,
             triggersEnabled: false,
@@ -1049,7 +1184,7 @@ public final class ModeController: ModeControlling {
         guard state.sessionIsActive else { return false }
         switch targetMode {
         case .work:
-            return !state.displaySleepAllowed && state.sessionTimeRemainingSeconds == 0
+            return false
         case .night:
             return state.displaySleepAllowed && state.sessionTimeRemainingSeconds == 0
         case let .travel(durationMinutes, _):
@@ -1061,21 +1196,6 @@ public final class ModeController: ModeControlling {
         case .off, .custom:
             return false
         }
-    }
-
-    private func stateMatchesReadinessSession(
-        _ state: AmphetamineState,
-        mode: OperatingMode
-    ) -> Bool {
-        guard case let .travel(_, expiresAt) = mode,
-              state.sessionIsActive,
-              state.displaySleepAllowed,
-              state.closedDisplayModeEnabled,
-              state.sessionTimeRemainingSeconds > 0
-        else { return false }
-        let expectedRemaining = Int(expiresAt.timeIntervalSince(clock.now).rounded(.up))
-        return expectedRemaining > 0
-            && abs(state.sessionTimeRemainingSeconds - expectedRemaining) <= 5
     }
 
     private func stateMatchesRecoverableReadinessSession(
@@ -1157,22 +1277,13 @@ public final class ModeController: ModeControlling {
         )
     }
 
-    private func observedTravelDurationMatchesRequest(
-        _ state: AmphetamineState,
-        mode: OperatingMode
-    ) -> Bool {
-        guard case let .travel(durationMinutes, _) = mode else { return true }
-        let requestedSeconds = durationMinutes * 60
-        return state.sessionTimeRemainingSeconds <= requestedSeconds
-            && state.sessionTimeRemainingSeconds >= requestedSeconds - 30
-    }
-
     private func stateMatchesOwnedSignature(
         _ state: AmphetamineState,
         signature: OwnedSessionSignature
     ) -> Bool {
+        guard signature.mode != .work else { return false }
         guard signature.purpose != .activeMode else {
-            return stateMatchesRequestedMode(state, mode: signature.mode)
+            return state.mismatch(for: signature.mode, check: .ongoing(clock.now)) == nil
         }
         guard let expected = signature.expectedState else { return false }
         return state.sessionIsActive == expected.sessionIsActive
@@ -1220,33 +1331,6 @@ public final class ModeController: ModeControlling {
         let expectedRemaining = Int(expiresAt.timeIntervalSince(clock.now).rounded(.up))
         return expectedRemaining > 0
             && abs(state.sessionTimeRemainingSeconds - expectedRemaining) <= 5
-    }
-
-    private func stateMatchesRequestedMode(_ state: AmphetamineState, mode: OperatingMode) -> Bool {
-        switch mode {
-        case .off:
-            return !state.sessionIsActive
-        case .work:
-            return state.sessionIsActive
-                && !state.displaySleepAllowed
-                && !state.closedDisplayModeEnabled
-                && state.sessionTimeRemainingSeconds == 0
-        case .night:
-            return state.sessionIsActive
-                && state.displaySleepAllowed
-                && state.closedDisplayModeEnabled
-                && state.sessionTimeRemainingSeconds == 0
-        case let .travel(_, expiresAt):
-            guard state.sessionIsActive,
-                  state.displaySleepAllowed,
-                  state.closedDisplayModeEnabled,
-                  state.sessionTimeRemainingSeconds > 0
-            else { return false }
-            let expectedRemaining = Int(expiresAt.timeIntervalSince(clock.now).rounded(.up))
-            return abs(state.sessionTimeRemainingSeconds - expectedRemaining) <= 5
-        case .custom:
-            return false
-        }
     }
 
     private func snapshot(

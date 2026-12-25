@@ -718,7 +718,19 @@ final class ApplicationCoordinatorTests: XCTestCase {
         XCTAssertTrue(work.title.contains("Work"))
         XCTAssertTrue(work.message.contains("Work"))
         XCTAssertEqual(work.confirmButtonTitle, "Start Work")
+    }
 
+    func testWorkConfirmationsExplainLateReplacementAndWhenWorkStops() {
+        let start = ModeSelectionConfirmation.start(.work).presentation
+        let replacement = ModeSelectionConfirmation.replaceActiveSession(.work).presentation
+        XCTAssertEqual(start.title, "Start Work?")
+        XCTAssertEqual(replacement.title, "End the Amphetamine Session and Start Work?")
+        for prompt in [start, replacement] {
+            XCTAssertTrue(prompt.message.contains("can end any active Amphetamine session"))
+            XCTAssertTrue(prompt.message.contains("starts while you decide"))
+            XCTAssertTrue(prompt.message.contains("quit Caffeine Modes"))
+            XCTAssertTrue(prompt.message.contains("On battery, it also stops below 15%"))
+        }
     }
 
     func testTravelStartConfirmationNamesSelectedDuration() {
@@ -775,7 +787,7 @@ final class ApplicationCoordinatorTests: XCTestCase {
         XCTAssertEqual(confirmationCount, 0)
     }
 
-    func testQuitWithoutActiveSessionTerminatesWithoutPromptOrMutation() throws {
+    func testQuitWithoutActiveSessionTerminatesWithoutPromptOrMutation() async throws {
         var promptCount = 0
         var endCount = 0
         let coordinator = ApplicationTerminationCoordinator(
@@ -787,12 +799,13 @@ final class ApplicationCoordinatorTests: XCTestCase {
             }
         )
 
-        XCTAssertEqual(try coordinator.decision(), .terminateNow)
+        let decision = try await coordinator.decision()
+        XCTAssertEqual(decision, .terminateNow)
         XCTAssertEqual(promptCount, 0)
         XCTAssertEqual(endCount, 0)
     }
 
-    func testSystemTerminationBypassesReadPromptAndMutation() throws {
+    func testSystemTerminationBypassesReadPromptAndMutation() async throws {
         var inspectionCount = 0
         var promptCount = 0
         var endCount = 0
@@ -808,16 +821,14 @@ final class ApplicationCoordinatorTests: XCTestCase {
             }
         )
 
-        XCTAssertEqual(
-            try coordinator.decision(for: .system),
-            .terminateNow
-        )
+        let decision = try await coordinator.decision(for: .system)
+        XCTAssertEqual(decision, .terminateNow)
         XCTAssertEqual(inspectionCount, 0)
         XCTAssertEqual(promptCount, 0)
         XCTAssertEqual(endCount, 0)
     }
 
-    func testExternalUserQuitUsesPromptedRoute() throws {
+    func testExternalUserQuitUsesPromptedRoute() async throws {
         var inspectionCount = 0
         var promptCount = 0
         let router = ApplicationTerminationRouter(
@@ -834,12 +845,13 @@ final class ApplicationCoordinatorTests: XCTestCase {
             )
         )
 
-        XCTAssertEqual(try router.decision(), .terminateNow)
+        let decision = try await router.decision()
+        XCTAssertEqual(decision, .terminateNow)
         XCTAssertEqual(inspectionCount, 1)
         XCTAssertEqual(promptCount, 1)
     }
 
-    func testTerminationRouterBypassesPromptOnlyForSystemRequest() throws {
+    func testTerminationRouterBypassesPromptOnlyForSystemRequest() async throws {
         var inspectionCount = 0
         var promptCount = 0
         let router = ApplicationTerminationRouter(
@@ -856,7 +868,8 @@ final class ApplicationCoordinatorTests: XCTestCase {
             )
         )
 
-        XCTAssertEqual(try router.decision(for: .system), .terminateNow)
+        let decision = try await router.decision(for: .system)
+        XCTAssertEqual(decision, .terminateNow)
         XCTAssertEqual(inspectionCount, 0)
         XCTAssertEqual(promptCount, 0)
     }
@@ -909,7 +922,7 @@ final class ApplicationCoordinatorTests: XCTestCase {
         XCTAssertEqual(presentation.cancelButtonTitle, "Cancel")
     }
 
-    func testUnsupportedAmphetamineQuitCanLeaveUnchangedWithoutMutation() throws {
+    func testUnsupportedAmphetamineQuitCanLeaveUnchangedWithoutMutation() async throws {
         var activePromptCount = 0
         var failedInspectionPromptCount = 0
         var endCount = 0
@@ -928,13 +941,14 @@ final class ApplicationCoordinatorTests: XCTestCase {
             }
         )
 
-        XCTAssertEqual(try coordinator.decision(), .terminateNow)
+        let decision = try await coordinator.decision()
+        XCTAssertEqual(decision, .terminateNow)
         XCTAssertEqual(activePromptCount, 0)
         XCTAssertEqual(failedInspectionPromptCount, 1)
         XCTAssertEqual(endCount, 0)
     }
 
-    func testFailedReadQuitCanCancelWithoutMutation() throws {
+    func testFailedReadQuitCanCancelWithoutMutation() async throws {
         var activePromptCount = 0
         var endCount = 0
         let coordinator = ApplicationTerminationCoordinator(
@@ -947,12 +961,13 @@ final class ApplicationCoordinatorTests: XCTestCase {
             chooseWhenInspectionFails: { .cancel }
         )
 
-        XCTAssertEqual(try coordinator.decision(), .terminateCancel)
+        let decision = try await coordinator.decision()
+        XCTAssertEqual(decision, .terminateCancel)
         XCTAssertEqual(activePromptCount, 0)
         XCTAssertEqual(endCount, 0)
     }
 
-    func testEndSessionAndQuitEndsBeforeTermination() throws {
+    func testEndSessionAndQuitEndsBeforeTermination() async throws {
         var endCount = 0
         let coordinator = ApplicationTerminationCoordinator(
             hasActiveSession: { true },
@@ -960,11 +975,12 @@ final class ApplicationCoordinatorTests: XCTestCase {
             choose: { .endAndQuit }
         )
 
-        XCTAssertEqual(try coordinator.decision(), .terminateNow)
+        let decision = try await coordinator.decision()
+        XCTAssertEqual(decision, .terminateNow)
         XCTAssertEqual(endCount, 1)
     }
 
-    func testLeaveSessionRunningQuitsWithoutEndingSession() throws {
+    func testLeaveSessionRunningQuitsWithoutEndingSession() async throws {
         var endCount = 0
         let coordinator = ApplicationTerminationCoordinator(
             hasActiveSession: { true },
@@ -972,11 +988,12 @@ final class ApplicationCoordinatorTests: XCTestCase {
             choose: { .leaveRunning }
         )
 
-        XCTAssertEqual(try coordinator.decision(), .terminateNow)
+        let decision = try await coordinator.decision()
+        XCTAssertEqual(decision, .terminateNow)
         XCTAssertEqual(endCount, 0)
     }
 
-    func testCancelQuitKeepsAppRunningWithoutEndingSession() throws {
+    func testCancelQuitKeepsAppRunningWithoutEndingSession() async throws {
         var endCount = 0
         let coordinator = ApplicationTerminationCoordinator(
             hasActiveSession: { true },
@@ -984,18 +1001,22 @@ final class ApplicationCoordinatorTests: XCTestCase {
             choose: { .cancel }
         )
 
-        XCTAssertEqual(try coordinator.decision(), .terminateCancel)
+        let decision = try await coordinator.decision()
+        XCTAssertEqual(decision, .terminateCancel)
         XCTAssertEqual(endCount, 0)
     }
 
-    func testQuitEndFailurePreventsTermination() {
+    func testQuitEndFailurePreventsTermination() async throws {
         let coordinator = ApplicationTerminationCoordinator(
             hasActiveSession: { true },
             endActiveSession: { throw ModeControlError.verificationFailed("Still active") },
             choose: { .endAndQuit }
         )
 
-        XCTAssertThrowsError(try coordinator.decision()) { error in
+        do {
+            _ = try await coordinator.decision()
+            XCTFail("Expected the end failure to stop Quit")
+        } catch {
             XCTAssertEqual(
                 error as? ModeControlError,
                 .verificationFailed("Still active")

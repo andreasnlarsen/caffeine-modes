@@ -10,19 +10,22 @@ public enum SetupRowAction: Equatable, Sendable {
     case getAmphetamine
     case updateAmphetamine
     case openAutomationSettings
+    case openFilesAndFolders
     case disableTriggers
     case openLockScreenSettings
     case getPowerProtect
+    case getPowerProtectForSix
     case openAmphetamine
 
     public var title: String {
         switch self {
         case .getAmphetamine: "Get Amphetamine"
         case .updateAmphetamine: "Update Amphetamine"
-        case .openAutomationSettings: "Open Settings"
+        case .openAutomationSettings, .openFilesAndFolders: "Open Settings"
         case .disableTriggers: "Turn Off Triggers"
         case .openLockScreenSettings: "Open Settings"
         case .getPowerProtect: "Get Power Protect"
+        case .getPowerProtectForSix: "PowerProtect for 6"
         case .openAmphetamine: "Open Amphetamine"
         }
     }
@@ -56,6 +59,9 @@ public struct DeveloperDiagnosticAvailability: Equatable, Sendable {
         if report.developerDiagnosticIsActive {
             return DeveloperDiagnosticAvailability(isEnabled: false, blockedStatus: nil)
         }
+        if report.nativeWorkIsActive {
+            return DeveloperDiagnosticAvailability(isEnabled: false, blockedStatus: "Turn Off Work first")
+        }
         guard report.amphetamineInstalled,
               report.supportedVersion,
               report.automation == .passed,
@@ -83,8 +89,8 @@ public struct DeveloperDiagnosticAvailability: Equatable, Sendable {
 }
 
 public struct SetupStatusPresentation: Equatable, Sendable {
-    public static let intro = "Complete each item once. Caffeine Modes does not need Accessibility access."
-    public static let coreGroupTitle = "For all modes"
+    public static let intro = "Work runs without Amphetamine. If Amphetamine is open, Work checks its sessions and Triggers. Caffeine Modes does not need Accessibility access."
+    public static let coreGroupTitle = "Amphetamine"
     public static let displaySleepGroupTitle = "For Night and Travel"
 
     public let amphetamine: SetupRowPresentation
@@ -155,7 +161,7 @@ public struct SetupStatusPresentation: Equatable, Sendable {
             return row(
                 title: RowTitle.amphetamine,
                 indicator: .needsAction,
-                detail: "Install Amphetamine to use Caffeine Modes.",
+                detail: "Install Amphetamine for Night and Travel.",
                 action: .getAmphetamine
             )
         }
@@ -268,6 +274,14 @@ public struct SetupStatusPresentation: Equatable, Sendable {
             )
         }
         guard report.powerProtect.isInstalled else {
+            if AmphetamineGeneration(version: report.detectedVersion) == .six {
+                return row(
+                    title: RowTitle.powerProtect,
+                    indicator: .needsAction,
+                    detail: "Amphetamine 6 needs PowerProtect 3. Installing it removes the version 5 helper.",
+                    action: .getPowerProtectForSix
+                )
+            }
             return row(
                 title: RowTitle.powerProtect,
                 indicator: .needsAction,
@@ -299,18 +313,31 @@ public struct SetupStatusPresentation: Equatable, Sendable {
         }
         let status = report.batteryProtection
         switch status.observation {
+        case .unsupportedSettings:
+            return row(
+                title: RowTitle.batteryProtection,
+                indicator: .needsAction,
+                detail: status.failureDetail ?? "Battery protection cannot be verified."
+            )
         case .matches:
             return row(
                 title: RowTitle.batteryProtection,
                 indicator: .complete,
-                detail: "Amphetamine ends sessions at \(status.requirement.thresholdPercent)%."
+                detail: "Night and Travel stop below \(status.requirement.thresholdPercent)%, even when plugged in."
             )
         case .mismatch:
             return row(
                 title: RowTitle.batteryProtection,
                 indicator: .needsAction,
-                detail: "In Session Defaults: end at \(status.requirement.thresholdPercent)%, no prompt, keep ‘Ignore charge’ off.",
+                detail: status.corrections.joined(separator: " "),
                 action: .openAmphetamine
+            )
+        case .accessDenied:
+            return row(
+                title: RowTitle.batteryProtection,
+                indicator: .needsAction,
+                detail: "macOS blocked the battery check. In Files & Folders, check Caffeine Modes access to ~/Library/Containers/com.if.Amphetamine/Data. Click Check Again. Even with access on, Night and Travel stay blocked until the check passes.",
+                action: .openFilesAndFolders
             )
         case .unavailable:
             return row(

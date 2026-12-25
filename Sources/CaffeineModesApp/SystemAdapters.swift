@@ -30,6 +30,8 @@ final class IOKitPowerAssertionInspector: PowerAssertionInspecting {
         var displayNames = Set<String>()
         var systemNames = Set<String>()
         var diskNames = Set<String>()
+        var displayWakingNames = Set<String>()
+        var lastHardwareInputAt: Date?
 
         for (pidNumber, assertions) in dictionary {
             let pid = pid_t(pidNumber.int32Value)
@@ -39,6 +41,20 @@ final class IOKitPowerAssertionInspector: PowerAssertionInspecting {
             if app?.bundleIdentifier == "com.if.Amphetamine" { continue }
 
             let owner = processName(pid: pid, application: app)
+            for assertion in assertions
+            where (assertion[kIOPMAssertionTypeKey as String] as? String) == "UserIsActive" {
+                let name = assertion[kIOPMAssertionNameKey as String] as? String ?? ""
+                switch UserActivitySource.parse(processName: owner, assertionName: name) {
+                case .hardware:
+                    let updated = assertion["AssertTimeoutUpdateTime"] as? Date
+                        ?? assertion["AssertStartWhen"] as? Date
+                    if let updated, updated > (lastHardwareInputAt ?? .distantPast) {
+                        lastHardwareInputAt = updated
+                    }
+                case let .application(name):
+                    displayWakingNames.insert(name)
+                }
+            }
             let isSystemProcess = isMacOSSystemProcess(pid: pid, application: app)
             for assertion in assertions {
                 guard let type = assertion[kIOPMAssertionTypeKey as String] as? String,
@@ -59,7 +75,9 @@ final class IOKitPowerAssertionInspector: PowerAssertionInspecting {
         return PowerAssertionReport(
             displaySleepBlockingProcesses: displayNames.sorted(),
             systemSleepBlockingProcesses: systemNames.sorted(),
-            diskIdleBlockingProcesses: diskNames.sorted()
+            diskIdleBlockingProcesses: diskNames.sorted(),
+            displayWakingProcesses: displayWakingNames.sorted(),
+            lastHardwareInputAt: lastHardwareInputAt
         )
     }
 
@@ -131,9 +149,7 @@ final class SystemScreenLockPolicyChecker: ScreenLockPolicyChecking {
                 deviceGracePeriodSeconds: Self.gracePeriodReads.value(timeout: timeout)
             )
         } catch DeviceGracePeriodReadError.sourceUnavailable {
-            // macOS 26 moved this setting to the device grace period. Its
-            // sysadminctl output can disagree with System Settings, so there
-            // is no safe legacy fallback on macOS 26 or later.
+            // On macOS 26 and later, sysadminctl can disagree with System Settings.
             if #available(macOS 26, *) {
                 throw ModeControlError.backend("macOS could not read the screen-lock grace period.")
             }
@@ -195,19 +211,33 @@ final class CGSessionScreenLockStateInspector: ScreenLockStateInspecting {
 final class AmphetaminePowerProtectInspector: PowerProtectInspecting {
     static let configurationPath = "/private/etc/sudoers.d/amphetamine_PowerProtect"
 
-    func inspect() -> PowerProtectStatus {
+    static func requiredPaths(for generation: AmphetamineGeneration, home: URL) -> [String] {
+        switch generation {
+        case .five:
+            [
+                home.appendingPathComponent("Library/Application Scripts/com.if.Amphetamine/powerProtect.scpt").path,
+                configurationPath
+            ]
+        case .six:
+            [
+                "/Library/Application Support/Amphetamine/PowerProtect.noindex/Amphetamine PowerProtect.app",
+                "/Library/LaunchDaemons/com.if.Amphetamine.PowerProtect.plist"
+            ]
+        }
+    }
+
+    func inspect(for generation: AmphetamineGeneration?) -> PowerProtectStatus {
         guard HostArchitecture.requiresPowerProtect(
             arm64Capability: Self.runtimeArm64Capability()
         ) else {
             return PowerProtectStatus(isRequired: false, isInstalled: false)
         }
-        let script = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Application Scripts/com.if.Amphetamine/powerProtect.scpt")
-        let configuration = URL(fileURLWithPath: Self.configurationPath)
+        guard let generation else { return PowerProtectStatus(isRequired: true, isInstalled: false) }
+        let files = FileManager.default
+        let paths = Self.requiredPaths(for: generation, home: files.homeDirectoryForCurrentUser)
         return PowerProtectStatus(
             isRequired: true,
-            isInstalled: FileManager.default.fileExists(atPath: script.path)
-                && FileManager.default.fileExists(atPath: configuration.path)
+            isInstalled: paths.allSatisfy { files.fileExists(atPath: $0) }
         )
     }
 
@@ -291,10 +321,10 @@ final class SystemClamshellContextInspector: ClamshellContextInspecting {
     }
 
     private static func externalPowerConnected() -> Bool? {
-        guard let unmanagedSnapshot = IOPSCopyPowerSourcesInfo() else { return nil }
-        let snapshot = unmanagedSnapshot.takeRetainedValue()
-        let sourceType = IOPSGetProvidingPowerSourceType(snapshot).takeUnretainedValue() as String
-        return externalPowerConnected(sourceType: sourceType)
+        guard let snapshot = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
+              let source = IOPSGetProvidingPowerSourceType(snapshot)?.takeUnretainedValue()
+        else { return nil }
+        return externalPowerConnected(sourceType: source as String)
     }
 
     private static func activeExternalDisplayPresent() -> Bool? {
@@ -346,17 +376,25 @@ final class AmphetamineBatteryProtectionInspector: AmphetamineBatteryProtectionI
     private final class PreferenceRead: @unchecked Sendable {
         let synchronize: () -> Bool
         let readSnapshot: () -> [String: Any]?
+        let readAccessError: () -> Int32?
 
         init(
             synchronize: @escaping () -> Bool,
-            readSnapshot: @escaping () -> [String: Any]?
+            readSnapshot: @escaping () -> [String: Any]?,
+            readAccessError: @escaping () -> Int32?
         ) {
             self.synchronize = synchronize
             self.readSnapshot = readSnapshot
+            self.readAccessError = readAccessError
         }
 
-        func configuration() -> AmphetamineBatteryProtectionConfiguration? {
-            guard synchronize(), let snapshot = readSnapshot() else { return nil }
+        func configuration() throws -> AmphetamineBatteryProtectionConfiguration? {
+            guard synchronize(), let snapshot = readSnapshot(), !snapshot.isEmpty else {
+                if let code = readAccessError(), code == EPERM || code == EACCES {
+                    throw AmphetaminePreferencesError.accessDenied
+                }
+                return nil
+            }
             return AmphetamineBatteryProtectionInspector.configuration(from: snapshot)
         }
     }
@@ -375,12 +413,12 @@ final class AmphetamineBatteryProtectionInspector: AmphetamineBatteryProtectionI
 
     private let inspections: FreshSingleFlight<AmphetamineBatteryProtectionConfiguration?>
 
-    init(homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser) {
-        let domain = homeDirectory
+    convenience init(homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser) {
+        let preferences = homeDirectory
             .appendingPathComponent("Library/Containers/com.if.Amphetamine/Data/Library/Preferences")
             .appendingPathComponent("com.if.Amphetamine")
-            .path as CFString
-        let preferenceRead = PreferenceRead(synchronize: {
+        let domain = preferences.path as CFString
+        self.init(synchronize: {
             CFPreferencesSynchronize(
                 domain,
                 kCFPreferencesCurrentUser,
@@ -393,22 +431,28 @@ final class AmphetamineBatteryProtectionInspector: AmphetamineBatteryProtectionI
                 kCFPreferencesCurrentUser,
                 kCFPreferencesAnyHost
             ) as? [String: Any]
+        }, readAccessError: {
+            guard #available(macOS 27, *) else { return nil }
+            let path = preferences.appendingPathExtension("plist").path
+            let descriptor = Darwin.open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW)
+            guard descriptor >= 0 else { return errno }
+            Darwin.close(descriptor)
+            return nil
         })
-        inspections = FreshSingleFlight {
-            preferenceRead.configuration()
-        }
     }
 
     init(
         synchronize: @escaping () -> Bool,
-        readSnapshot: @escaping () -> [String: Any]?
+        readSnapshot: @escaping () -> [String: Any]?,
+        readAccessError: @escaping () -> Int32? = { nil }
     ) {
         let preferenceRead = PreferenceRead(
             synchronize: synchronize,
-            readSnapshot: readSnapshot
+            readSnapshot: readSnapshot,
+            readAccessError: readAccessError
         )
         inspections = FreshSingleFlight {
-            preferenceRead.configuration()
+            try preferenceRead.configuration()
         }
     }
 
@@ -458,6 +502,54 @@ final class AmphetamineBatteryProtectionInspector: AmphetamineBatteryProtectionI
         let doubleValue = number.doubleValue
         guard doubleValue.isFinite, doubleValue.rounded() == doubleValue else { return nil }
         return Int(exactly: number.int64Value)
+    }
+}
+
+final class SystemLockedDisplayObserver: LockedDisplayObserving {
+    private let lockState: ScreenLockStateInspecting
+    private let displayState: DisplayStateInspecting
+    private let assertions: PowerAssertionInspecting
+
+    init(
+        lockState: ScreenLockStateInspecting,
+        displayState: DisplayStateInspecting,
+        assertions: PowerAssertionInspecting
+    ) {
+        self.lockState = lockState
+        self.displayState = displayState
+        self.assertions = assertions
+    }
+
+    func observe() -> LockedDisplayObservation {
+        // Keep the display on if the Mac might be in use.
+        let locked = (try? lockState.screenIsLocked()) ?? false
+        let lit = displayState.currentState() == .visible
+        var secondsSinceRealInput = TimeInterval.infinity
+        if locked, lit {
+            if let report = try? assertions.inspect(timeout: 0.25) {
+                if let lastInput = report.lastHardwareInputAt {
+                    secondsSinceRealInput = max(0, Date().timeIntervalSince(lastInput))
+                }
+            } else if let anyInput = CGEventType(rawValue: ~0) {
+                // Preserve the input grace period when assertions are unavailable.
+                secondsSinceRealInput = CGEventSource.secondsSinceLastEventType(
+                    .hidSystemState,
+                    eventType: anyInput
+                )
+            }
+        }
+        return LockedDisplayObservation(
+            locked: locked,
+            anyDisplayLit: lit,
+            secondsSinceRealInput: secondsSinceRealInput
+        )
+    }
+}
+
+final class SystemBatteryLevelInspector: BatteryLevelInspecting {
+    func currentChargePercent() -> Int? {
+        guard let snapshot = IOPSCopyPowerSourcesInfo()?.takeRetainedValue() else { return nil }
+        return SystemNativeWork.batteryPercent(in: snapshot)
     }
 }
 
@@ -599,8 +691,7 @@ private enum BoundedProcessRunner {
         }
     }
 
-    // posix_spawn and waitpid keep this exact child unreaped until signaling is complete.
-    // Its PID cannot be reused while this function owns the wait.
+    // Only this runner may reap the child so its PID cannot be reused between signals.
     private static func stopOwnedChild(
         _ pid: pid_t,
         hardDeadlineNanoseconds: UInt64

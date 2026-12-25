@@ -30,12 +30,14 @@ final class ModeControllerTests: XCTestCase {
         for source in TransitionMatrixSource.allCases {
             for target in TransitionMatrixTarget.allCases {
                 let fixture = Fixture()
+                let controller = fixture.controller
                 fixture.clamshellContext.lidState = .open
-                let sourceProjection = configureMatrixSource(source, fixture: fixture)
+                try configureMatrixSource(source, fixture: fixture, controller: controller)
                 let priorOwnershipID = fixture.store.ownedSessionSignature?.id
+                let replacingAmphetamine = fixture.amphetamine.state.sessionIsActive
                 let requestedMode = target.mode(now: fixture.clock.now)
 
-                let snapshot = try fixture.controller.transition(
+                let snapshot = try controller.transition(
                     to: requestedMode,
                     replacingActiveSession: true
                 )
@@ -47,7 +49,9 @@ final class ModeControllerTests: XCTestCase {
                     target.travelDurationMinutes,
                     context
                 )
-                XCTAssertEqual(fixture.store.lastRequestedMode, snapshot.requestedMode, context)
+                XCTAssertEqual(fixture.nativeWork.active, target == .work, context)
+                let persistedMode = target == .work ? OperatingMode.off : snapshot.requestedMode
+                XCTAssertEqual(fixture.store.lastRequestedMode, persistedMode, context)
 
                 switch target {
                 case .off:
@@ -55,10 +59,10 @@ final class ModeControllerTests: XCTestCase {
                     XCTAssertNil(fixture.store.ownedSessionSignature, context)
                     XCTAssertEqual(fixture.display.sleepCount, 0, context)
                 case .work:
-                    XCTAssertTrue(fixture.amphetamine.state.sessionIsActive, context)
-                    XCTAssertFalse(fixture.amphetamine.state.displaySleepAllowed, context)
-                    XCTAssertFalse(fixture.amphetamine.state.closedDisplayModeEnabled, context)
-                    XCTAssertEqual(fixture.amphetamine.state.sessionTimeRemainingSeconds, 0, context)
+                    XCTAssertFalse(fixture.amphetamine.state.sessionIsActive, context)
+                    XCTAssertFalse(fixture.amphetamine.commands.contains { $0.hasPrefix("start") }, context)
+                    XCTAssertEqual(snapshot.ownershipMarker?.mode, .work, context)
+                    XCTAssertNil(fixture.store.ownedSessionSignature, context)
                     XCTAssertEqual(fixture.display.sleepCount, 0, context)
                 case .night:
                     XCTAssertTrue(fixture.amphetamine.state.sessionIsActive, context)
@@ -78,7 +82,7 @@ final class ModeControllerTests: XCTestCase {
                     XCTAssertEqual(fixture.display.sleepCount, 1, context)
                 }
 
-                if target != .off {
+                if target == .night || target == .travel {
                     let marker = try XCTUnwrap(fixture.store.ownedSessionSignature, context)
                     XCTAssertEqual(marker.mode.displayName, target.displayName, context)
                     XCTAssertEqual(
@@ -91,7 +95,7 @@ final class ModeControllerTests: XCTestCase {
                     }
                 }
 
-                if sourceProjection != .off {
+                if replacingAmphetamine {
                     let endIndex = try XCTUnwrap(
                         fixture.amphetamine.commands.firstIndex(of: "end"),
                         context
@@ -115,7 +119,7 @@ final class ModeControllerTests: XCTestCase {
     func testTravelCanReplaceItselfWithADifferentDuration() throws {
         let fixture = Fixture()
         fixture.clamshellContext.lidState = .open
-        _ = configureMatrixSource(.travel, fixture: fixture)
+        configureClosedDisplaySource(.travel, fixture: fixture)
 
         let snapshot = try fixture.controller.transition(
             to: .travel(durationMinutes: 30, expiresAt: fixture.clock.now),
@@ -186,6 +190,7 @@ final class ModeControllerTests: XCTestCase {
 
                     let context = "\(source.rawValue) -> \(target.rawValue), \(safeContext)"
                     XCTAssertEqual(snapshot.requestedMode.displayName, target.displayName, context)
+                    XCTAssertEqual(fixture.nativeWork.active, target == .work, context)
                     XCTAssertTrue(fixture.amphetamine.commands.contains("end"), context)
                     XCTAssertEqual(fixture.clamshellContext.callCount, 2, context)
                     XCTAssertNotEqual(sourceMode, .off, context)
@@ -241,6 +246,7 @@ final class ModeControllerTests: XCTestCase {
                         )
                     }
                     XCTAssertFalse(fixture.amphetamine.commands.contains("end"))
+                    XCTAssertEqual(fixture.nativeWork.maintainCount, 0)
                     XCTAssertFalse(
                         fixture.amphetamine.commands.contains { $0.hasPrefix("start") }
                     )
@@ -284,32 +290,21 @@ final class ModeControllerTests: XCTestCase {
         XCTAssertEqual(fixture.store.lastRequestedMode, .night)
     }
 
-    @discardableResult
     private func configureMatrixSource(
         _ source: TransitionMatrixSource,
-        fixture: Fixture
-    ) -> OperatingMode {
+        fixture: Fixture,
+        controller: ModeController
+    ) throws {
         switch source {
         case .off:
-            fixture.amphetamine.state = .inactive
-            fixture.store.lastRequestedMode = .off
-            fixture.store.ownedSessionSignature = nil
-            return .off
+            break
         case .work:
-            return configureOwnedSource(
-                .work,
-                state: AmphetamineState(
-                    sessionIsActive: true,
-                    displaySleepAllowed: false,
-                    closedDisplayModeEnabled: false,
-                    triggersEnabled: false
-                ),
-                fixture: fixture
-            )
+            _ = try controller.transition(to: .work, replacingActiveSession: true)
+            XCTAssertTrue(fixture.nativeWork.active)
         case .night:
-            return configureClosedDisplaySource(.night, fixture: fixture)
+            configureClosedDisplaySource(.night, fixture: fixture)
         case .travel:
-            return configureClosedDisplaySource(.travel, fixture: fixture)
+            configureClosedDisplaySource(.travel, fixture: fixture)
         case .custom:
             fixture.amphetamine.state = AmphetamineState(
                 sessionIsActive: true,
@@ -319,7 +314,6 @@ final class ModeControllerTests: XCTestCase {
             )
             fixture.store.lastRequestedMode = .custom
             fixture.store.ownedSessionSignature = nil
-            return .custom
         }
     }
 
@@ -385,47 +379,56 @@ final class ModeControllerTests: XCTestCase {
         return mode
     }
 
-    func testWorkUsesFixedOrderAndVerifiesBeforeCommit() throws {
+    func testWorkChecksRunningAmphetamineBeforeAcquiringNativeAssertions() throws {
         let fixture = Fixture()
-        let snapshot = try fixture.controller.transition(to: .work, replacingActiveSession: true)
+        let controller = fixture.controller
+        fixture.screenLockState.isLocked = false
+        fixture.nativeWork.onMaintain = { [amphetamine = fixture.amphetamine] in
+            XCTAssertFalse(amphetamine.commands.isEmpty)
+            XCTAssertTrue(amphetamine.commands.allSatisfy { $0 == "read" })
+        }
 
-        XCTAssertEqual(
-            fixture.amphetamine.commands,
-            ["read", "read", "startInfinite:false", "read"]
-        )
+        let snapshot = try controller.transition(to: .work, replacingActiveSession: true)
+
         XCTAssertEqual(snapshot.requestedMode, .work)
         XCTAssertEqual(snapshot.health, .ready)
-        XCTAssertEqual(fixture.store.lastRequestedMode, .work)
-        XCTAssertNotNil(fixture.store.ownedSessionSignature)
+        XCTAssertTrue(fixture.nativeWork.active)
+        XCTAssertTrue(fixture.nativeWork.keepingDisplayAwake)
+        XCTAssertEqual(snapshot.ownershipMarker?.mode, .work)
+        XCTAssertNil(fixture.store.ownedSessionSignature)
         XCTAssertEqual(fixture.display.sleepCount, 0)
+        XCTAssertEqual(controller.reconcile().ownershipMarker?.id, snapshot.ownershipMarker?.id)
     }
 
-    func testWorkNormalizesInactiveClosedDisplayDefaultBeforeStarting() throws {
+    func testWorkPreservesInactiveClosedDisplayDefaultBeforeStarting() throws {
         let fixture = Fixture()
+        let controller = fixture.controller
         fixture.amphetamine.state.closedDisplayModeEnabled = true
 
-        let snapshot = try fixture.controller.transition(to: .work, replacingActiveSession: true)
+        let snapshot = try controller.transition(to: .work, replacingActiveSession: true)
 
-        XCTAssertEqual(
-            fixture.amphetamine.commands,
-            ["read", "read", "closed:false", "read", "startInfinite:false", "read"]
-        )
         XCTAssertEqual(snapshot.requestedMode, .work)
-        XCTAssertFalse(fixture.amphetamine.state.closedDisplayModeEnabled)
+        XCTAssertTrue(fixture.amphetamine.commands.allSatisfy { $0 == "read" })
+        XCTAssertFalse(fixture.amphetamine.state.sessionIsActive)
+        XCTAssertTrue(fixture.amphetamine.state.closedDisplayModeEnabled)
+        XCTAssertNil(fixture.store.ownedSessionSignature)
     }
 
     func testWorkNeverChangesClosedDisplayModeAfterSessionStart() throws {
         let fixture = Fixture()
+        let controller = fixture.controller
+        _ = try controller.transition(to: .work, replacingActiveSession: true)
+        fixture.amphetamine.state.closedDisplayModeEnabled = true
 
-        _ = try fixture.controller.transition(to: .work, replacingActiveSession: true)
+        XCTAssertEqual(controller.reconcile().requestedMode, .work)
+        _ = try controller.transition(to: .off, replacingActiveSession: true)
 
-        guard let startIndex = fixture.amphetamine.commands.firstIndex(of: "startInfinite:false") else {
-            return XCTFail("Expected Work to start.")
-        }
-        XCTAssertFalse(fixture.amphetamine.commands.dropFirst(startIndex + 1).contains("closed:false"))
+        XCTAssertFalse(fixture.nativeWork.active)
+        XCTAssertTrue(fixture.amphetamine.commands.allSatisfy { $0 == "read" })
+        XCTAssertTrue(fixture.amphetamine.state.closedDisplayModeEnabled)
     }
 
-    func testWorkNormalizesInactiveClosedDisplayDefaultWithClosedOrUnknownLid() throws {
+    func testWorkPreservesInactiveClosedDisplayDefaultWithClosedOrUnknownLid() throws {
         for lidState in [LidState.closed, .unavailable] {
             let fixture = Fixture()
             fixture.amphetamine.state.closedDisplayModeEnabled = true
@@ -437,10 +440,8 @@ final class ModeControllerTests: XCTestCase {
             )
 
             XCTAssertEqual(snapshot.requestedMode, .work)
-            XCTAssertEqual(
-                fixture.amphetamine.commands,
-                ["read", "read", "closed:false", "read", "startInfinite:false", "read"]
-            )
+            XCTAssertTrue(fixture.amphetamine.commands.allSatisfy { $0 == "read" })
+            XCTAssertTrue(fixture.amphetamine.state.closedDisplayModeEnabled)
             XCTAssertEqual(fixture.clamshellContext.callCount, 0)
         }
     }
@@ -527,6 +528,7 @@ final class ModeControllerTests: XCTestCase {
             XCTAssertEqual(error as? ModeControlError, .activeSessionRequiresConfirmation)
         }
         XCTAssertEqual(fixture.clamshellContext.callCount, 1)
+        XCTAssertEqual(fixture.nativeWork.maintainCount, 0)
         XCTAssertEqual(fixture.amphetamine.commands, ["read", "read"])
         XCTAssertTrue(fixture.amphetamine.state.sessionIsActive)
     }
@@ -557,11 +559,12 @@ final class ModeControllerTests: XCTestCase {
         XCTAssertEqual(snapshot.requestedMode, .work)
         XCTAssertEqual(
             fixture.amphetamine.commands,
-            ["read", "read", "end", "read", "startInfinite:false", "read"]
+            ["read", "read", "end", "read", "read"]
         )
         XCTAssertEqual(fixture.clamshellContext.callCount, 2)
-        XCTAssertTrue(fixture.amphetamine.state.sessionIsActive)
-        XCTAssertFalse(fixture.amphetamine.state.displaySleepAllowed)
+        XCTAssertFalse(fixture.amphetamine.state.sessionIsActive)
+        XCTAssertEqual(snapshot.ownershipMarker?.mode, .work)
+        XCTAssertNil(fixture.store.ownedSessionSignature)
         XCTAssertFalse(fixture.amphetamine.state.closedDisplayModeEnabled)
     }
 
@@ -596,11 +599,12 @@ final class ModeControllerTests: XCTestCase {
         XCTAssertEqual(snapshot.requestedMode, .work)
         XCTAssertEqual(
             fixture.amphetamine.commands,
-            ["read", "read", "end", "read", "startInfinite:false", "read"]
+            ["read", "read", "end", "read", "read"]
         )
         XCTAssertEqual(fixture.clamshellContext.callCount, 2)
-        XCTAssertTrue(fixture.amphetamine.state.sessionIsActive)
-        XCTAssertFalse(fixture.amphetamine.state.displaySleepAllowed)
+        XCTAssertFalse(fixture.amphetamine.state.sessionIsActive)
+        XCTAssertEqual(snapshot.ownershipMarker?.mode, .work)
+        XCTAssertNil(fixture.store.ownedSessionSignature)
         XCTAssertFalse(fixture.amphetamine.state.closedDisplayModeEnabled)
     }
 
@@ -747,7 +751,7 @@ final class ModeControllerTests: XCTestCase {
         )
     }
 
-    func testWorkNormalizesInactiveDefaultAfterReplacingActiveNonClosedDisplaySession() throws {
+    func testWorkPreservesInactiveDefaultAfterReplacingActiveNonClosedDisplaySession() throws {
         let fixture = Fixture()
         fixture.amphetamine.inactiveClosedDisplayDefaultEnabled = true
         fixture.amphetamine.state = AmphetamineState(
@@ -764,10 +768,9 @@ final class ModeControllerTests: XCTestCase {
         )
 
         XCTAssertEqual(snapshot.requestedMode, .work)
-        XCTAssertEqual(
-            fixture.amphetamine.commands,
-            ["read", "read", "end", "read", "closed:false", "read", "startInfinite:false", "read"]
-        )
+        XCTAssertEqual(fixture.amphetamine.commands, ["read", "read", "end", "read", "read"])
+        XCTAssertTrue(fixture.amphetamine.state.closedDisplayModeEnabled)
+        XCTAssertTrue(fixture.amphetamine.inactiveClosedDisplayDefaultEnabled)
         XCTAssertEqual(fixture.clamshellContext.callCount, 0)
     }
 
@@ -799,13 +802,10 @@ final class ModeControllerTests: XCTestCase {
         )
 
         XCTAssertEqual(snapshot.requestedMode, .work)
-        XCTAssertEqual(
-            fixture.amphetamine.commands,
-            ["read", "read", "end", "read", "closed:false", "read", "startInfinite:false", "read"]
-        )
+        XCTAssertEqual(fixture.amphetamine.commands, ["read", "read", "end", "read", "read"])
         XCTAssertEqual(fixture.clamshellContext.callCount, 2)
-        XCTAssertFalse(fixture.amphetamine.state.closedDisplayModeEnabled)
-        XCTAssertFalse(fixture.amphetamine.inactiveClosedDisplayDefaultEnabled)
+        XCTAssertTrue(fixture.amphetamine.state.closedDisplayModeEnabled)
+        XCTAssertTrue(fixture.amphetamine.inactiveClosedDisplayDefaultEnabled)
     }
 
     func testOffCanEndActiveClosedDisplaySessionWithClosedLid() throws {
@@ -829,49 +829,52 @@ final class ModeControllerTests: XCTestCase {
         XCTAssertFalse(fixture.amphetamine.state.sessionIsActive)
     }
 
-    func testFailedWorkStartAfterDefaultNormalizationLeavesSafeOffAndAllowsRetry() throws {
+    func testFailedWorkStartPreservesAmphetamineDefaultsAndAllowsRetry() throws {
         let fixture = Fixture()
+        let controller = fixture.controller
         fixture.amphetamine.state.closedDisplayModeEnabled = true
-        fixture.amphetamine.failureCommand = "startInfinite"
+        fixture.nativeWork.error = ModeControlError.backend("Assertion failed")
 
         XCTAssertThrowsError(
-            try fixture.controller.transition(to: .work, replacingActiveSession: true)
+            try controller.transition(to: .work, replacingActiveSession: true)
         )
+        XCTAssertFalse(fixture.nativeWork.active)
         XCTAssertFalse(fixture.amphetamine.state.sessionIsActive)
-        XCTAssertFalse(fixture.amphetamine.state.closedDisplayModeEnabled)
-        XCTAssertFalse(fixture.amphetamine.inactiveClosedDisplayDefaultEnabled)
+        XCTAssertTrue(fixture.amphetamine.state.closedDisplayModeEnabled)
+        XCTAssertTrue(fixture.amphetamine.inactiveClosedDisplayDefaultEnabled)
         XCTAssertNil(fixture.store.ownedSessionSignature)
+        XCTAssertEqual(controller.reconcile().requestedMode, .off)
 
-        fixture.amphetamine.failureCommand = nil
-        let snapshot = try fixture.controller.transition(
+        fixture.nativeWork.error = nil
+        let snapshot = try controller.transition(
             to: .work,
             replacingActiveSession: true
         )
 
         XCTAssertEqual(snapshot.requestedMode, .work)
-        XCTAssertTrue(fixture.amphetamine.state.sessionIsActive)
-        XCTAssertFalse(fixture.amphetamine.state.closedDisplayModeEnabled)
+        XCTAssertTrue(fixture.nativeWork.active)
+        XCTAssertFalse(fixture.amphetamine.state.sessionIsActive)
+        XCTAssertTrue(fixture.amphetamine.state.closedDisplayModeEnabled)
     }
 
-    func testWorkRepairsInactiveDefaultChangedLaterInAmphetamine() throws {
+    func testWorkRequiresVerifiedOffBeforeNativeAcquisition() throws {
         let fixture = Fixture()
-        _ = try fixture.controller.transition(to: .work, replacingActiveSession: true)
-        _ = try fixture.controller.transition(to: .off, replacingActiveSession: true)
+        let controller = fixture.controller
+        configureClosedDisplaySource(.night, fixture: fixture)
+        fixture.amphetamine.refuseToEnd = true
+        XCTAssertThrowsError(try controller.transition(to: .work, replacingActiveSession: true))
+        XCTAssertEqual(fixture.nativeWork.maintainCount, 0)
+        XCTAssertTrue(fixture.amphetamine.state.sessionIsActive)
 
-        fixture.amphetamine.state.closedDisplayModeEnabled = true
-        fixture.amphetamine.commands.removeAll()
-
-        let snapshot = try fixture.controller.transition(
-            to: .work,
-            replacingActiveSession: true
-        )
+        fixture.amphetamine.refuseToEnd = false
+        fixture.nativeWork.onMaintain = { [amphetamine = fixture.amphetamine] in
+            XCTAssertFalse(amphetamine.state.sessionIsActive)
+            XCTAssertTrue(amphetamine.commands.suffix(2).elementsEqual(["end", "read"]))
+        }
+        let snapshot = try controller.transition(to: .work, replacingActiveSession: true)
 
         XCTAssertEqual(snapshot.requestedMode, .work)
-        XCTAssertEqual(
-            fixture.amphetamine.commands,
-            ["read", "read", "closed:false", "read", "startInfinite:false", "read"]
-        )
-        XCTAssertFalse(fixture.amphetamine.inactiveClosedDisplayDefaultEnabled)
+        XCTAssertTrue(fixture.nativeWork.active)
     }
 
     func testNightDoesNotLetAnAssertionOverrideVerifiedDisplaySleep() throws {
@@ -984,7 +987,11 @@ final class ModeControllerTests: XCTestCase {
         XCTAssertThrowsError(
             try fixture.controller.transition(to: .night, replacingActiveSession: true)
         ) { error in
-            XCTAssertEqual(error as? ModeControlError, .batteryProtectionNotConfigured(.night))
+            guard case let .batteryProtectionNotConfigured(failedMode, status) = error as? ModeControlError else {
+                return XCTFail("Expected a battery configuration error, got \(error)")
+            }
+            XCTAssertEqual(failedMode, .night)
+            XCTAssertEqual(status.observation, .mismatch)
         }
         XCTAssertFalse(fixture.amphetamine.commands.contains(where: { $0.hasPrefix("start") }))
         XCTAssertEqual(fixture.display.sleepCount, 0)
@@ -1230,7 +1237,8 @@ final class ModeControllerTests: XCTestCase {
         XCTAssertThrowsError(try fixture.controller.transition(to: .work, replacingActiveSession: false)) { error in
             XCTAssertEqual(error as? ModeControlError, .activeSessionRequiresConfirmation)
         }
-        XCTAssertFalse(fixture.amphetamine.commands.contains("startInfinite:false"))
+        XCTAssertTrue(fixture.amphetamine.commands.allSatisfy { $0 == "read" })
+        XCTAssertEqual(fixture.nativeWork.maintainCount, 0)
     }
 
     func testCustomDetailDescribesProjectionMismatchWithoutOwnershipClaim() {
@@ -1259,7 +1267,8 @@ final class ModeControllerTests: XCTestCase {
         ) { error in
             XCTAssertEqual(error as? ModeControlError, .sessionStartRequiresConfirmation)
         }
-        XCTAssertFalse(fixture.amphetamine.commands.contains("startInfinite:false"))
+        XCTAssertTrue(fixture.amphetamine.commands.allSatisfy { $0 == "read" })
+        XCTAssertEqual(fixture.nativeWork.maintainCount, 0)
     }
 
     func testExplicitReplacementCanReplaceUnownedSession() throws {
@@ -1292,7 +1301,8 @@ final class ModeControllerTests: XCTestCase {
         ) { error in
             XCTAssertEqual(error as? ModeControlError, .activeSessionRequiresConfirmation)
         }
-        XCTAssertFalse(fixture.amphetamine.commands.contains("startInfinite:false"))
+        XCTAssertTrue(fixture.amphetamine.commands.allSatisfy { $0 == "read" })
+        XCTAssertEqual(fixture.nativeWork.maintainCount, 0)
     }
 
     func testExplicitOffEndsSessionThatStartsDuringPreflight() throws {
@@ -1316,8 +1326,8 @@ final class ModeControllerTests: XCTestCase {
 
     func testManualAmphetamineChangeInvalidatesOwnership() throws {
         let fixture = Fixture()
-        _ = try fixture.controller.transition(to: .work, replacingActiveSession: true)
-        fixture.amphetamine.state.displaySleepAllowed = true
+        _ = try fixture.controller.transition(to: .night, replacingActiveSession: true)
+        fixture.amphetamine.state.displaySleepAllowed = false
 
         let snapshot = fixture.controller.reconcile()
         XCTAssertEqual(snapshot.requestedMode, .custom)
@@ -1354,10 +1364,20 @@ final class ModeControllerTests: XCTestCase {
 
     func testTimedSessionCannotMasqueradeAsOwnedWork() throws {
         let fixture = Fixture()
-        _ = try fixture.controller.transition(to: .work, replacingActiveSession: true)
-        fixture.amphetamine.state.sessionTimeRemainingSeconds = 5 * 60
+        let controller = fixture.controller
+        _ = try controller.transition(to: .work, replacingActiveSession: true)
+        fixture.amphetamine.state = AmphetamineState(
+            sessionIsActive: true,
+            displaySleepAllowed: false,
+            closedDisplayModeEnabled: false,
+            triggersEnabled: false,
+            sessionTimeRemainingSeconds: 5 * 60
+        )
 
-        let snapshot = fixture.controller.reconcile()
+        let snapshot = controller.reconcile()
+        XCTAssertFalse(fixture.nativeWork.active)
+        XCTAssertTrue(fixture.amphetamine.state.sessionIsActive)
+        XCTAssertFalse(fixture.amphetamine.commands.contains("end"))
         XCTAssertEqual(snapshot.requestedMode, .custom)
         XCTAssertEqual(snapshot.health, .conflicted)
     }
@@ -1425,14 +1445,7 @@ final class ModeControllerTests: XCTestCase {
 
     func testFailedReplacementInvalidatesPriorProjectionWhenStartIsUnconfirmed() {
         let fixture = Fixture()
-        let marker = OwnedSessionSignature(mode: .work, startedAt: fixture.clock.now)
-        fixture.store.ownedSessionSignature = marker
-        fixture.amphetamine.state = AmphetamineState(
-            sessionIsActive: true,
-            displaySleepAllowed: false,
-            closedDisplayModeEnabled: false,
-            triggersEnabled: false
-        )
+        configureClosedDisplaySource(.travel, fixture: fixture)
         fixture.amphetamine.failureCommand = "startInfinite"
 
         XCTAssertThrowsError(
@@ -1447,18 +1460,11 @@ final class ModeControllerTests: XCTestCase {
 
     func testSameModeStartErrorAfterMutationInvalidatesPriorProjection() {
         let fixture = Fixture()
-        let marker = OwnedSessionSignature(mode: .work, startedAt: fixture.clock.now)
-        fixture.store.ownedSessionSignature = marker
-        fixture.amphetamine.state = AmphetamineState(
-            sessionIsActive: true,
-            displaySleepAllowed: false,
-            closedDisplayModeEnabled: false,
-            triggersEnabled: false
-        )
+        configureClosedDisplaySource(.night, fixture: fixture)
         fixture.amphetamine.errorAfterMutationCommand = "startInfinite"
 
         XCTAssertThrowsError(
-            try fixture.controller.transition(to: .work, replacingActiveSession: true)
+            try fixture.controller.transition(to: .night, replacingActiveSession: true)
         )
 
         XCTAssertNil(fixture.store.ownedSessionSignature)
@@ -1476,7 +1482,7 @@ final class ModeControllerTests: XCTestCase {
         fixture.amphetamine.failureCommand = "startInfinite"
 
         XCTAssertThrowsError(
-            try fixture.controller.transition(to: .work, replacingActiveSession: true)
+            try fixture.controller.transition(to: .night, replacingActiveSession: true)
         )
 
         XCTAssertNil(fixture.store.ownedSessionSignature)
@@ -1488,15 +1494,7 @@ final class ModeControllerTests: XCTestCase {
 
     func testReplacementEndErrorAfterMutationClearsStaleOwnershipAfterRecovery() {
         let fixture = Fixture()
-        let marker = OwnedSessionSignature(mode: .work, startedAt: fixture.clock.now)
-        fixture.store.ownedSessionSignature = marker
-        fixture.store.lastRequestedMode = .work
-        fixture.amphetamine.state = AmphetamineState(
-            sessionIsActive: true,
-            displaySleepAllowed: false,
-            closedDisplayModeEnabled: false,
-            triggersEnabled: false
-        )
+        configureClosedDisplaySource(.travel, fixture: fixture)
         fixture.amphetamine.errorAfterMutationCommand = "end"
 
         XCTAssertThrowsError(
@@ -1532,16 +1530,10 @@ final class ModeControllerTests: XCTestCase {
         XCTAssertEqual(relaunched.health, .ready)
     }
 
-    func testFailedOffVerificationRetainsPriorOwnedSession() {
+    func testFailedOffVerificationRetainsPriorOwnedSession() throws {
         let fixture = Fixture()
-        let marker = OwnedSessionSignature(mode: .work, startedAt: fixture.clock.now)
-        fixture.store.ownedSessionSignature = marker
-        fixture.amphetamine.state = AmphetamineState(
-            sessionIsActive: true,
-            displaySleepAllowed: false,
-            closedDisplayModeEnabled: false,
-            triggersEnabled: false
-        )
+        configureClosedDisplaySource(.night, fixture: fixture)
+        let marker = try XCTUnwrap(fixture.store.ownedSessionSignature)
         fixture.amphetamine.refuseToEnd = true
 
         XCTAssertThrowsError(
@@ -1613,7 +1605,7 @@ final class ModeControllerTests: XCTestCase {
         }
 
         XCTAssertThrowsError(
-            try fixture.controller.transition(to: .work, replacingActiveSession: true)
+            try fixture.controller.transition(to: .night, replacingActiveSession: true)
         ) { error in
             guard case let ModeControlError.backend(detail) = error else {
                 return XCTFail("Expected a backend timeout error.")
@@ -1641,14 +1633,14 @@ final class ModeControllerTests: XCTestCase {
             guard count == 3 else { return }
             fixture.amphetamine.state = AmphetamineState(
                 sessionIsActive: true,
-                displaySleepAllowed: true,
+                displaySleepAllowed: false,
                 closedDisplayModeEnabled: true,
                 triggersEnabled: false
             )
         }
 
         XCTAssertThrowsError(
-            try fixture.controller.transition(to: .work, replacingActiveSession: true)
+            try fixture.controller.transition(to: .night, replacingActiveSession: true)
         )
 
         XCTAssertNil(fixture.store.ownedSessionSignature)
@@ -1657,19 +1649,18 @@ final class ModeControllerTests: XCTestCase {
 
     func testCompletedStartDoesNotClaimUnrelatedRecoveryState() {
         let fixture = Fixture()
-        fixture.amphetamine.failureCommand = "closed"
         fixture.amphetamine.onRead = { count in
             guard count == 3 else { return }
             fixture.amphetamine.state = AmphetamineState(
                 sessionIsActive: true,
-                displaySleepAllowed: true,
+                displaySleepAllowed: false,
                 closedDisplayModeEnabled: true,
                 triggersEnabled: false
             )
         }
 
         XCTAssertThrowsError(
-            try fixture.controller.transition(to: .work, replacingActiveSession: true)
+            try fixture.controller.transition(to: .night, replacingActiveSession: true)
         )
 
         XCTAssertNil(fixture.store.ownedSessionSignature)
@@ -1678,7 +1669,6 @@ final class ModeControllerTests: XCTestCase {
 
     func testCompletedStartRetainsFallbackOwnershipWhenRecoveryReadFails() throws {
         let fixture = Fixture()
-        fixture.amphetamine.failureCommand = "closed"
         fixture.amphetamine.onRead = { count in
             if count >= 3 {
                 fixture.amphetamine.readError = ModeControlError.backend("Injected read failure")
@@ -1686,11 +1676,10 @@ final class ModeControllerTests: XCTestCase {
         }
 
         XCTAssertThrowsError(
-            try fixture.controller.transition(to: .work, replacingActiveSession: true)
+            try fixture.controller.transition(to: .night, replacingActiveSession: true)
         )
         XCTAssertEqual(fixture.store.ownedSessionSignature?.purpose, .pendingCleanup)
 
-        fixture.amphetamine.failureCommand = nil
         fixture.amphetamine.readError = nil
         fixture.amphetamine.onRead = nil
         try fixture.controller.endActiveSessionForQuit()
@@ -1707,7 +1696,7 @@ final class ModeControllerTests: XCTestCase {
         }
 
         XCTAssertThrowsError(
-            try fixture.controller.transition(to: .work, replacingActiveSession: true)
+            try fixture.controller.transition(to: .night, replacingActiveSession: true)
         )
 
         XCTAssertEqual(fixture.amphetamine.commands.filter { $0 == "read" }.count, 3)
@@ -1772,14 +1761,7 @@ final class ModeControllerTests: XCTestCase {
 
     func testAmbiguousOffTimeoutClearsMarkerAfterFreshInactiveObservation() {
         let fixture = Fixture()
-        let marker = OwnedSessionSignature(mode: .work, startedAt: fixture.clock.now)
-        fixture.store.ownedSessionSignature = marker
-        fixture.amphetamine.state = AmphetamineState(
-            sessionIsActive: true,
-            displaySleepAllowed: false,
-            closedDisplayModeEnabled: false,
-            triggersEnabled: false
-        )
+        configureClosedDisplaySource(.night, fixture: fixture)
         fixture.amphetamine.timeoutAfterMutationCommand = "end"
 
         XCTAssertThrowsError(
@@ -1793,16 +1775,7 @@ final class ModeControllerTests: XCTestCase {
 
     func testFailedOffWithoutCleanupObservationInvalidatesOwnership() {
         let fixture = Fixture()
-        fixture.store.ownedSessionSignature = OwnedSessionSignature(
-            mode: .work,
-            startedAt: fixture.clock.now
-        )
-        fixture.amphetamine.state = AmphetamineState(
-            sessionIsActive: true,
-            displaySleepAllowed: false,
-            closedDisplayModeEnabled: false,
-            triggersEnabled: false
-        )
+        configureClosedDisplaySource(.night, fixture: fixture)
         fixture.amphetamine.refuseToEnd = true
         fixture.amphetamine.onRead = { count in
             if count >= 3 {
@@ -1824,14 +1797,8 @@ final class ModeControllerTests: XCTestCase {
 
     func testOffEndsOwnedSessionEvenWhenTriggersWereManuallyEnabled() throws {
         let fixture = Fixture()
-        let marker = OwnedSessionSignature(mode: .work, startedAt: fixture.clock.now)
-        fixture.store.ownedSessionSignature = marker
-        fixture.amphetamine.state = AmphetamineState(
-            sessionIsActive: true,
-            displaySleepAllowed: false,
-            closedDisplayModeEnabled: false,
-            triggersEnabled: true
-        )
+        configureClosedDisplaySource(.night, fixture: fixture)
+        fixture.amphetamine.state.triggersEnabled = true
 
         let snapshot = try fixture.controller.transition(to: .off, replacingActiveSession: true)
         XCTAssertEqual(snapshot.requestedMode, .off)
@@ -1882,16 +1849,7 @@ final class ModeControllerTests: XCTestCase {
 
     func testQuitRecoversPostMutationTimeoutAndFinalizesVerifiedOff() throws {
         let fixture = Fixture()
-        fixture.store.ownedSessionSignature = OwnedSessionSignature(
-            mode: .work,
-            startedAt: fixture.clock.now
-        )
-        fixture.amphetamine.state = AmphetamineState(
-            sessionIsActive: true,
-            displaySleepAllowed: false,
-            closedDisplayModeEnabled: false,
-            triggersEnabled: false
-        )
+        configureClosedDisplaySource(.night, fixture: fixture)
         fixture.amphetamine.timeoutAfterMutationCommand = "end"
         fixture.amphetamine.onOperation = { timeout in
             if fixture.amphetamine.receivedTimeouts.count == 2 {
@@ -1942,17 +1900,11 @@ final class ModeControllerTests: XCTestCase {
         XCTAssertEqual(fixture.store.lastRequestedMode, .off)
     }
 
-    func testQuitFailureLeavesOwnedMarkerAndThrows() {
+    func testQuitFailureLeavesOwnedMarkerAndThrows() throws {
         let fixture = Fixture()
         let controller = fixture.controller
-        let marker = OwnedSessionSignature(mode: .work, startedAt: fixture.clock.now)
-        fixture.store.ownedSessionSignature = marker
-        fixture.amphetamine.state = AmphetamineState(
-            sessionIsActive: true,
-            displaySleepAllowed: false,
-            closedDisplayModeEnabled: false,
-            triggersEnabled: false
-        )
+        configureClosedDisplaySource(.night, fixture: fixture)
+        let marker = try XCTUnwrap(fixture.store.ownedSessionSignature)
         fixture.amphetamine.refuseToEnd = true
 
         XCTAssertThrowsError(try controller.endActiveSessionForQuit())
@@ -1966,7 +1918,7 @@ final class ModeControllerTests: XCTestCase {
         XCTAssertEqual(snapshot.health, .backendMismatch)
         XCTAssertEqual(
             snapshot.detail,
-            "Caffeine Modes could not verify Off, so it will remain open."
+            "Amphetamine still reports an active session. Caffeine Modes will stay open."
         )
 
         let relaunchedSnapshot = fixture.controller.reconcile()
@@ -1974,16 +1926,10 @@ final class ModeControllerTests: XCTestCase {
         XCTAssertEqual(relaunchedSnapshot.health, .backendMismatch)
     }
 
-    func testQuitStaysOpenWhenOwnedSessionCannotBeRead() {
+    func testQuitStaysOpenWhenOwnedSessionCannotBeRead() throws {
         let fixture = Fixture()
-        let marker = OwnedSessionSignature(mode: .work, startedAt: fixture.clock.now)
-        fixture.store.ownedSessionSignature = marker
-        fixture.amphetamine.state = AmphetamineState(
-            sessionIsActive: true,
-            displaySleepAllowed: false,
-            closedDisplayModeEnabled: false,
-            triggersEnabled: false
-        )
+        configureClosedDisplaySource(.night, fixture: fixture)
+        let marker = try XCTUnwrap(fixture.store.ownedSessionSignature)
         fixture.amphetamine.readError = ModeControlError.automationDenied
 
         XCTAssertThrowsError(try fixture.controller.endActiveSessionForQuit())
@@ -2055,7 +2001,7 @@ final class ModeControllerTests: XCTestCase {
         XCTAssertTrue(snapshot.requiresPostUnlockChoice)
         XCTAssertEqual(snapshot.safety, .travelUnlocked)
         XCTAssertTrue(fixture.amphetamine.state.sessionIsActive)
-        XCTAssertFalse(fixture.amphetamine.commands.contains("startInfinite:false"))
+        XCTAssertEqual(fixture.nativeWork.maintainCount, 0)
     }
 
     func testUnlockDoesNotMutateWhenTriggersChangedDuringAwayMode() throws {
@@ -2121,15 +2067,20 @@ final class ModeControllerTests: XCTestCase {
         XCTAssertEqual(fixture.screenLockState.callCount, 0)
     }
 
-    func testUnlockSignalSkipsLockInspectionWhileWorkIsOwned() throws {
+    func testUnlockSignalRestoresNativeDisplayHoldWithoutPrompting() throws {
         let fixture = Fixture()
-        _ = try fixture.controller.transition(to: .work, replacingActiveSession: true)
-        fixture.screenLockState.error = ModeControlError.backend("Lock state unavailable")
+        let controller = fixture.controller
+        fixture.screenLockState.isLocked = true
+        let work = try controller.transition(to: .work, replacingActiveSession: true)
+        XCTAssertFalse(fixture.nativeWork.keepingDisplayAwake)
 
-        let snapshot = try fixture.controller.handleScreenUnlocked(expectedOwnershipID: nil)
+        fixture.screenLockState.isLocked = false
+        let snapshot = try controller.handleScreenUnlocked(expectedOwnershipID: work.ownershipMarker?.id)
 
         XCTAssertEqual(snapshot.requestedMode, .work)
-        XCTAssertEqual(fixture.screenLockState.callCount, 0)
+        XCTAssertFalse(snapshot.requiresPostUnlockChoice)
+        XCTAssertTrue(fixture.nativeWork.keepingDisplayAwake)
+        XCTAssertEqual(snapshot.ownershipMarker?.id, work.ownershipMarker?.id)
     }
 
     func testLockedNightResleepsAfterFreshVerification() throws {
@@ -2137,8 +2088,10 @@ final class ModeControllerTests: XCTestCase {
         let controller = fixture.controller
         _ = try controller.transition(to: .night, replacingActiveSession: true)
         fixture.screenLockState.isLocked = true
+        fixture.displayState.observation = .visible
+        fixture.display.onSleep = { fixture.displayState.observation = .allAsleep }
 
-        let snapshot = try controller.resleepNightIfLocked(
+        let snapshot = try controller.sleepDisplaysIfLocked(
             expectedOwnershipID: fixture.store.ownedSessionSignature?.id
         )
 
@@ -2154,8 +2107,10 @@ final class ModeControllerTests: XCTestCase {
         _ = try controller.transition(to: .night, replacingActiveSession: true)
         fixture.screenLockState.isLocked = true
         fixture.assertions.blockers = ["Raycast"]
+        fixture.displayState.observation = .visible
+        fixture.display.onSleep = { fixture.displayState.observation = .allAsleep }
 
-        let snapshot = try controller.resleepNightIfLocked(
+        let snapshot = try controller.sleepDisplaysIfLocked(
             expectedOwnershipID: fixture.store.ownedSessionSignature?.id
         )
 
@@ -2172,7 +2127,7 @@ final class ModeControllerTests: XCTestCase {
         fixture.displayState.observation = .visible
         fixture.display.error = ModeControlError.backend("Display sleep request failed")
 
-        let snapshot = try controller.resleepNightIfLocked(
+        let snapshot = try controller.sleepDisplaysIfLocked(
             expectedOwnershipID: fixture.store.ownedSessionSignature?.id
         )
 
@@ -2188,7 +2143,7 @@ final class ModeControllerTests: XCTestCase {
         fixture.screenLockState.queuedLockStates = [true, true, false]
         let lockCallsBefore = fixture.screenLockState.callCount
 
-        let snapshot = try fixture.controller.resleepNightIfLocked(
+        let snapshot = try fixture.controller.sleepDisplaysIfLocked(
             expectedOwnershipID: fixture.store.ownedSessionSignature?.id
         )
 
@@ -2205,8 +2160,10 @@ final class ModeControllerTests: XCTestCase {
         _ = try fixture.controller.transition(to: .night, replacingActiveSession: true)
         fixture.screenLockState.queuedLockStates = [true, true, true, true]
         fixture.screenLockState.isLocked = false
+        fixture.displayState.observation = .visible
+        fixture.display.onSleep = { fixture.displayState.observation = .allAsleep }
 
-        let snapshot = try fixture.controller.resleepNightIfLocked(
+        let snapshot = try fixture.controller.sleepDisplaysIfLocked(
             expectedOwnershipID: fixture.store.ownedSessionSignature?.id
         )
 
@@ -2226,7 +2183,7 @@ final class ModeControllerTests: XCTestCase {
         fixture.screenLockState.isLocked = true
         let initialSleepCount = fixture.display.sleepCount
 
-        let snapshot = try fixture.controller.resleepNightIfLocked(
+        let snapshot = try fixture.controller.sleepDisplaysIfLocked(
             expectedOwnershipID: fixture.store.ownedSessionSignature?.id
         )
 
@@ -2265,7 +2222,7 @@ final class ModeControllerTests: XCTestCase {
         fixture.screenLockState.isLocked = true
         let sleepCount = fixture.display.sleepCount
 
-        let snapshot = try fixture.controller.resleepNightIfLocked(
+        let snapshot = try fixture.controller.sleepDisplaysIfLocked(
             expectedOwnershipID: staleOwnershipID
         )
 
@@ -2373,11 +2330,40 @@ final class ModeControllerTests: XCTestCase {
             XCTAssertThrowsError(
                 try fixture.controller.transition(to: mode, replacingActiveSession: true)
             ) { error in
-                XCTAssertEqual(error as? ModeControlError, .batteryProtectionNotConfigured(mode))
+                guard case let .batteryProtectionNotConfigured(failedMode, status) = error as? ModeControlError else {
+                    return XCTFail("Expected a battery configuration error, got \(error)")
+                }
+                XCTAssertEqual(failedMode, mode)
+                XCTAssertEqual(status.observation, .mismatch)
             }
             XCTAssertFalse(fixture.amphetamine.commands.contains { $0.hasPrefix("start") })
             XCTAssertFalse(fixture.amphetamine.commands.contains("end"))
         }
+    }
+
+    func testBatteryReadDenialBlocksNightAndTravelWithoutChangingWork() throws {
+        let fixture = Fixture()
+        let controller = fixture.controller
+        fixture.batteryProtection.error = AmphetaminePreferencesError.accessDenied
+        let work = try controller.transition(to: .work, replacingActiveSession: true)
+        let commandCount = fixture.amphetamine.commands.count
+        for mode in [OperatingMode.night, .travel(durationMinutes: 90, expiresAt: Date())] {
+            XCTAssertThrowsError(
+                try controller.transition(to: mode, replacingActiveSession: true)
+            ) { error in
+                guard case let .batteryProtectionNotConfigured(failedMode, status) = error as? ModeControlError else {
+                    return XCTFail("Expected a battery configuration error, got \(error)")
+                }
+                XCTAssertEqual(failedMode, mode)
+                XCTAssertEqual(status.observation, .accessDenied)
+            }
+            XCTAssertTrue(fixture.amphetamine.commands.dropFirst(commandCount).allSatisfy { $0 == "read" })
+            XCTAssertTrue(fixture.nativeWork.active)
+            XCTAssertEqual(controller.reconcile().ownershipMarker?.id, work.ownershipMarker?.id)
+        }
+        _ = try controller.transition(to: .off, replacingActiveSession: true)
+        XCTAssertFalse(fixture.nativeWork.active)
+        XCTAssertFalse(fixture.amphetamine.state.sessionIsActive)
     }
 
     func testUnavailableBatteryProtectionFailsClosedForNight() {
@@ -2387,7 +2373,11 @@ final class ModeControllerTests: XCTestCase {
         XCTAssertThrowsError(
             try fixture.controller.transition(to: .night, replacingActiveSession: true)
         ) { error in
-            XCTAssertEqual(error as? ModeControlError, .batteryProtectionNotConfigured(.night))
+            guard case let .batteryProtectionNotConfigured(failedMode, status) = error as? ModeControlError else {
+                return XCTFail("Expected a battery configuration error, got \(error)")
+            }
+            XCTAssertEqual(failedMode, .night)
+            XCTAssertEqual(status.observation, .unavailable)
         }
         XCTAssertFalse(fixture.amphetamine.commands.contains { $0.hasPrefix("start") })
     }
@@ -2486,7 +2476,7 @@ final class ModeControllerTests: XCTestCase {
 
     func testBatteryProtectionIsRecheckedAfterReplacementBeforeAwayModeStarts() throws {
         let fixture = Fixture()
-        _ = try fixture.controller.transition(to: .work, replacingActiveSession: true)
+        configureClosedDisplaySource(.travel, fixture: fixture)
         let matching = try XCTUnwrap(fixture.batteryProtection.configuration)
         var mismatch = matching
         mismatch.thresholdPercent = 10
@@ -2541,8 +2531,7 @@ private enum TransitionMatrixTarget: String, CaseIterable {
 
     var startCommandPrefix: String? {
         switch self {
-        case .off: nil
-        case .work: "startInfinite:false"
+        case .off, .work: nil
         case .night: "startInfinite:true"
         case .travel: "startTimed:90:true"
         }

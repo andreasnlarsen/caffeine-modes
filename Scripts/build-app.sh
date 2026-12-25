@@ -6,34 +6,32 @@ app_name="Caffeine Modes"
 bundle="$project_root/build/$app_name.app"
 contents="$bundle/Contents"
 identity="${CODE_SIGN_IDENTITY:--}"
-app_version="${APP_VERSION:-1.2.1}"
-build_number="${BUILD_NUMBER:-9}"
+source "$project_root/Scripts/release-metadata.sh"
 
 mkdir -p "$project_root/build" "$project_root/dist"
 if [[ -e "$bundle" ]]; then
     rm -rf "$bundle"
 fi
 
+typeset -a binaries=()
 for architecture in arm64 x86_64; do
-    swift build \
-        --disable-sandbox \
-        --package-path "$project_root" \
-        --configuration release \
-        --product CaffeineModes \
-        --arch "$architecture" \
+    build_args=(
+        --disable-sandbox
+        --package-path "$project_root"
+        --configuration release
+        --product CaffeineModes
+        --arch "$architecture"
         --scratch-path "$project_root/.build-$architecture"
+    )
+    swift build "${build_args[@]}"
+    bin_dir="$(swift build "${build_args[@]}" --show-bin-path)"
+    test -x "$bin_dir/CaffeineModes"
+    binaries+=("$bin_dir/CaffeineModes")
 done
 
-arm_binary="$project_root/.build-arm64/arm64-apple-macosx/release/CaffeineModes"
-intel_binary="$project_root/.build-x86_64/x86_64-apple-macosx/release/CaffeineModes"
-test -x "$arm_binary"
-test -x "$intel_binary"
-
 mkdir -p "$contents/MacOS" "$contents/Resources"
-lipo -create "$arm_binary" "$intel_binary" -output "$contents/MacOS/CaffeineModes"
+lipo -create "${binaries[@]}" -output "$contents/MacOS/CaffeineModes"
 cp "$project_root/Resources/Info.plist" "$contents/Info.plist"
-plutil -replace CFBundleShortVersionString -string "$app_version" "$contents/Info.plist"
-plutil -replace CFBundleVersion -string "$build_number" "$contents/Info.plist"
 
 "$project_root/Scripts/generate-icon.sh" >/dev/null
 cp "$project_root/dist/AppIcon.icns" "$contents/Resources/AppIcon.icns"

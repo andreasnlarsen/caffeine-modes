@@ -1,4 +1,5 @@
 import AppKit
+import Carbon
 import CaffeineModesAppSupport
 import CaffeineModesCore
 import Foundation
@@ -8,6 +9,14 @@ final class AmphetamineClient: AmphetamineControlling {
 
     var isInstalled: Bool {
         MainThreadExecutor.run { Self.applicationURL != nil }
+    }
+
+    var isRunning: Bool {
+        MainThreadExecutor.run {
+            !NSRunningApplication.runningApplications(
+                withBundleIdentifier: Self.bundleIdentifier
+            ).isEmpty
+        }
     }
 
     var installedVersion: String? {
@@ -24,21 +33,41 @@ final class AmphetamineClient: AmphetamineControlling {
         tell application id "com.if.Amphetamine"
             return {session is active, display sleep allowed, closed display mode enabled, Triggers are enabled, session time remaining}
         end tell
-        """, timeout: timeout) { descriptor in
-            guard descriptor.numberOfItems >= 5 else {
-                throw ModeControlError.backend("Amphetamine returned an incomplete status response.")
-            }
+        """, timeout: timeout, transform: Self.decodeState)
+    }
 
-            let active = descriptor.atIndex(1)?.booleanValue ?? false
-            let remainingSeconds = Int(descriptor.atIndex(5)?.int32Value ?? -3)
-            return AmphetamineState(
-                sessionIsActive: active,
-                displaySleepAllowed: descriptor.atIndex(2)?.booleanValue ?? false,
-                closedDisplayModeEnabled: descriptor.atIndex(3)?.booleanValue ?? false,
-                triggersEnabled: descriptor.atIndex(4)?.booleanValue ?? false,
-                sessionTimeRemainingSeconds: remainingSeconds
-            )
+    @MainActor
+    static func decodeState(_ descriptor: NSAppleEventDescriptor) throws -> AmphetamineState {
+        func field(_ index: Int, _ name: String) throws -> NSAppleEventDescriptor {
+            guard descriptor.numberOfItems >= index, let item = descriptor.atIndex(index),
+                  item.descriptorType != typeNull
+            else { throw ModeControlError.backend("Amphetamine didn’t return \(name).") }
+            return item
         }
+        func flag(_ index: Int, _ name: String) throws -> Bool {
+            let item = try field(index, name)
+            switch item.descriptorType {
+            case typeBoolean, typeTrue, typeFalse: return item.booleanValue
+            case typeSInt16, typeSInt32, typeSInt64:
+                guard [0, 1].contains(item.int32Value) else {
+                    throw ModeControlError.backend("Amphetamine returned an invalid value for \(name).")
+                }
+                return item.int32Value == 1
+            default: throw ModeControlError.backend("Amphetamine returned an invalid value for \(name).")
+            }
+        }
+        let active = try flag(1, "the session status")
+        let display = try flag(2, "the display sleep setting")
+        let lid = try flag(3, "the Closed-Display Mode setting")
+        let triggers = try flag(4, "the Triggers setting")
+        let timer = try field(5, "the session timer")
+        guard [typeSInt16, typeSInt32, typeSInt64].contains(timer.descriptorType) else {
+            throw ModeControlError.backend("Amphetamine returned an invalid session timer.")
+        }
+        return AmphetamineState(
+            sessionIsActive: active, displaySleepAllowed: display, closedDisplayModeEnabled: lid,
+            triggersEnabled: triggers, sessionTimeRemainingSeconds: Int(timer.int32Value)
+        )
     }
 
     func startInfiniteSession(displaySleepAllowed: Bool, timeout: TimeInterval) throws {
@@ -87,7 +116,8 @@ final class AmphetamineClient: AmphetamineControlling {
 
     @MainActor
     private static var applicationURL: URL? {
-        NSWorkspace.shared.urlForApplication(withBundleIdentifier: Self.bundleIdentifier)
+        NSRunningApplication.runningApplications(withBundleIdentifier: bundleIdentifier).first?.bundleURL
+            ?? NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleIdentifier)
     }
 
     private func execute<T: Sendable>(

@@ -2,37 +2,26 @@
 set -euo pipefail
 
 project_root="${0:A:h:h}"
-version="${APP_VERSION:-1.2.1}"
-dmg="${1:-$project_root/dist/Caffeine-Modes-$version.dmg}"
-mount_point=""
+source "$project_root/Scripts/release-metadata.sh"
+image="${1:-$dmg}"
+test -f "$image" || { print -u2 "DMG missing at $image"; exit 1; }
+codesign --verify --strict --verbose=2 -R="$developer_id" "$image"
+xcrun stapler validate "$image"
+spctl --assess --type open --context context:primary-signature --verbose=2 "$image"
 
+mount_point="$(mktemp -d)"
 cleanup() {
-    if [[ -n "$mount_point" ]]; then
-        hdiutil detach -quiet "$mount_point" || true
-    fi
+    hdiutil detach -quiet "$mount_point" || return 1
+    rmdir "$mount_point"
 }
+if ! hdiutil attach -readonly -nobrowse -quiet -mountpoint "$mount_point" "$image"; then
+    rmdir "$mount_point"
+    exit 1
+fi
 trap cleanup EXIT
-
-test -f "$dmg"
-codesign --verify --strict --verbose=2 "$dmg"
-xcrun stapler validate "$dmg"
-spctl --assess --type open --context context:primary-signature --verbose=2 "$dmg"
-
-attach_output="$(hdiutil attach -readonly -nobrowse -plist "$dmg")"
-mount_point="$(print -r -- "$attach_output" | plutil -extract system-entities xml1 -o - - | rg -o '<string>/Volumes/[^<]+' | sed 's/<string>//' | tail -1)"
-test -n "$mount_point"
 bundle="$mount_point/Caffeine Modes.app"
-test -d "$bundle"
-codesign --verify --deep --strict --verbose=2 "$bundle"
-entitlements="$(codesign -d --entitlements :- "$bundle" 2>/dev/null | tr -d '[:space:]')"
-[[ "$entitlements" == *'<key>com.apple.security.automation.apple-events</key><true/>'* ]]
+"$project_root/Scripts/verify-app.sh" "$bundle" --developer-id
 xcrun stapler validate "$bundle"
 spctl --assess --type execute --verbose=2 "$bundle"
 
-architectures="$(lipo -archs "$bundle/Contents/MacOS/CaffeineModes")"
-[[ "$architectures" == *arm64* ]]
-[[ "$architectures" == *x86_64* ]]
-team="$(codesign -dv --verbose=4 "$bundle" 2>&1 | awk -F= '/^TeamIdentifier=/ {print $2}')"
-test "$team" = "D79LWN85PJ"
-
-printf 'PASS RELEASE VERIFIED\n'
+printf 'PASS RELEASE VERIFIED %s (%s)\n' "$version" "$build_number"
